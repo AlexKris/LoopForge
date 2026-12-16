@@ -40,6 +40,10 @@ func (e *Engine) assignSOPWorkBranches(ctx context.Context, ec domain.TelemetryC
 		}
 		return defaultWorkBranch(ec.IssueNumber, issueID, now)
 	})
+	// Resolve the project key once so all checkouts share one issue label.
+	getProject := sync.OnceValues(func() (domain.Project, bool) {
+		return e.repo.Project(ec.ProjectID)
+	})
 	for i := range repositories {
 		repository := &repositories[i]
 		if repository.ReadOnly || repository.AlignOnly || repository.RequireExistingWorkBranch ||
@@ -54,7 +58,7 @@ func (e *Engine) assignSOPWorkBranches(ctx context.Context, ec domain.TelemetryC
 		if err != nil {
 			return fmt.Errorf("仓库 %q 的工作分支命名配置无效：%w", definition.Name, err)
 		}
-		branch := naming.Prefix + strings.TrimPrefix(generateDefault(), domain.DefaultWorkBranchPrefix)
+		var branch string
 		if naming.Mode == domain.WorkBranchNamingAI {
 			executor, _ := repo.BuiltInExecutor(naming.ExecutorID)
 			task := input
@@ -72,6 +76,16 @@ func (e *Engine) assignSOPWorkBranches(ctx context.Context, ec domain.TelemetryC
 				return e.checkSOPWorkBranchCollision(ctx, ec.ResponsibleUserID, *repository, branch)
 			})
 		} else {
+			if naming.Prefix == "loop-autodev/" && ec.IssueNumber > 0 {
+				project, found := getProject()
+				if !found || strings.TrimSpace(project.Key) == "" {
+					return fmt.Errorf("缺少项目标识，无法生成工作分支")
+				}
+				stamp := now.In(time.FixedZone("UTC+8", 8*60*60)).Format("200601021504")
+				branch = fmt.Sprintf("%s%s-%d-%s", naming.Prefix, project.Key, ec.IssueNumber, stamp)
+			} else {
+				branch = naming.Prefix + strings.TrimPrefix(generateDefault(), domain.DefaultWorkBranchPrefix)
+			}
 			err = validateSOPWorkBranch(branch, *repository, definition)
 		}
 		if err != nil {

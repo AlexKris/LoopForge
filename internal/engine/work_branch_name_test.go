@@ -31,6 +31,46 @@ func gitBranchName(name string) bool {
 	return exec.Command("git", "check-ref-format", "refs/heads/"+name).Run() == nil
 }
 
+func TestSOPWorkBranchAutoDev(t *testing.T) {
+	e, store := retryEngine(t)
+	project := domain.Project{ID: "branch-demo", Key: "DEMO", Name: "Branch demo"}
+	if err := store.PutProject(project); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"api", "front", "legacy"} {
+		prefix := "loop-autodev/"
+		if id == "legacy" {
+			prefix = "feature-"
+		}
+		if err := store.PutRepository(domain.Repository{
+			ID: id, Name: id, ProjectID: project.ID, DefaultBranch: "main",
+			WorkBranchNaming: &domain.WorkBranchNaming{Mode: domain.WorkBranchNamingPrefix, Prefix: prefix},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Date(2026, 12, 31, 16, 5, 59, 0, time.UTC)
+	ec := domain.TelemetryContext{ProjectID: project.ID, IssueNumber: 22}
+	repos := []domain.RepositoryContext{
+		{RepositoryID: "api"}, {RepositoryID: "front"}, {RepositoryID: "legacy"},
+		{RepositoryID: "api", WorkBranch: "existing", RequireExistingWorkBranch: true},
+		{RepositoryID: "front", ReadOnly: true},
+	}
+	if err := e.assignSOPWorkBranches(context.Background(), ec, repos, "", now, nil); err != nil {
+		t.Fatal(err)
+	}
+	const want = "loop-autodev/DEMO-22-202701010005"
+	for _, r := range repos[:2] {
+		if r.WorkBranch != want || !r.CreateNewWorkBranch || !gitBranchName(r.WorkBranch) {
+			t.Fatalf("unexpected generated branch: %+v", r)
+		}
+	}
+	legacy := "feature-fix-issue-22-" + now.Local().Format("20060102-1504")
+	if repos[2].WorkBranch != legacy || repos[3].WorkBranch != "existing" || repos[4].WorkBranch != "" {
+		t.Fatalf("other branch selections changed: %+v", repos[2:])
+	}
+}
+
 func TestSOPWorkBranchNamingRetriesAnExistingRemoteName(t *testing.T) {
 	const taken = "aicb/payment-timeout-retry"
 	const available = "aicb/retry-payment-timeouts"
