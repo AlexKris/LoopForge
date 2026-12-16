@@ -1202,6 +1202,13 @@ function bind(){
     state.workflow.browserVerification=e.target.checked;
     dirty();
   };
+  $('#workflowWorkBranchTemplate').oninput=e=>{
+    if(flowReadOnly())return;
+    const template=e.target.value.trim();
+    if(template)state.workflow.workBranchTemplate=template;
+    else delete state.workflow.workBranchTemplate;
+    dirty();
+  };
   $('#workflowTags').oninput=e=>{if(!state.workflow)return;state.workflow.tags=e.target.value.split(',').map(x=>x.trim()).filter(Boolean);dirty()};
   $('#workflowMetricCategory').onchange=e=>{if(!state.workflow)return;state.workflow.metricCategory=e.target.value;dirty()};
   $('#workflowSOPLane').onchange=e=>{if(!state.workflow)return;state.workflow.sopLane=e.target.value;dirty()};

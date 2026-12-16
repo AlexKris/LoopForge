@@ -160,7 +160,7 @@ func (e *Engine) prepareAutoAssign(ctx context.Context, wf domain.WorkflowDefini
 		return nil, profile, "", fmt.Errorf("项目暂无可用的在线执行机器，请启动平台执行机器或共享一台在线机器")
 	}
 	if !preflight {
-		if err := e.assignSOPWorkBranches(ctx, ec, repositories, input, time.Now().UTC(), candidates); err != nil {
+		if err := e.assignSOPWorkBranches(ctx, ec, repositories, input, wf.WorkBranchTemplate, time.Now().UTC(), candidates); err != nil {
 			return nil, profile, "", err
 		}
 		// Repository naming can add a strict branch creation requirement.

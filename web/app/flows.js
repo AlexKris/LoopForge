@@ -266,6 +266,9 @@ function renderFlowHeader(){
 function renderWorkflowMeta(){
   const workflows=catalogWorkflows();
   const wf=state.workflow;
+  const branchTemplate=$('#workflowWorkBranchTemplate');
+  branchTemplate.value=wf?.workBranchTemplate||'';
+  branchTemplate.disabled=flowReadOnly(wf);
   const browserVerification=$('#workflowBrowserVerification');
   browserVerification.checked=!!wf?.browserVerification;
   browserVerification.disabled=flowReadOnly(wf);

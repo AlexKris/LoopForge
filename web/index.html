@@ -509,6 +509,11 @@
               <div class="flow-field-hint">用逗号分隔标签，支持在 LOOP 列表中快速检索</div>
             </div>
             <div class="flow-field-wrap">
+              <label for="workflowWorkBranchTemplate" class="flow-field-label">工作分支模板</label>
+              <input id="workflowWorkBranchTemplate" class="input flow-input" placeholder="task/{issue}-{slug}-{timestamp}" aria-describedby="workflowWorkBranchTemplateHint" spellcheck="false">
+              <div id="workflowWorkBranchTemplateHint" class="flow-field-hint">留空沿用仓库规则。必填 {issue}（项目编号）和 {timestamp}（北京时间，精确到分钟）。使用 {slug} 时，需求描述首行须写 Branch-Slug: fix-example（最多 48 位小写英文、数字和连字符）。</div>
+            </div>
+            <div class="flow-field-wrap">
               <label for="workflowDescription" class="flow-field-label">流程说明与适用范围</label>
               <textarea id="workflowDescription" class="textarea flow-textarea" rows="3" placeholder="简要说明本流程的入口条件、预期交付产物和适用场景..."></textarea>
             </div>

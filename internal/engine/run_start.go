@@ -233,7 +233,7 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 		if _, err := workflowSandboxRequirements(e.repo, wf); err != nil {
 			return domain.Run{}, err
 		}
-		if err := e.assignSOPWorkBranches(ctx, executionContext, repositories, input, time.Now().UTC(), nil); err != nil {
+		if err := e.assignSOPWorkBranches(ctx, executionContext, repositories, input, wf.WorkBranchTemplate, time.Now().UTC(), nil); err != nil {
 			return domain.Run{}, err
 		}
 		if err := e.requireRunnerRepositoryCapabilities(executionContext.ExecutionRunnerID, repositories); err != nil {

@@ -743,6 +743,12 @@ func (r *CatalogRepo) putWorkflow(v domain.WorkflowDefinition, publishing bool) 
 	if strings.TrimSpace(v.ID) == "" || strings.TrimSpace(v.Name) == "" {
 		return errors.New("workflow id and name are required")
 	}
+	v.WorkBranchTemplate = strings.TrimSpace(v.WorkBranchTemplate)
+	if v.WorkBranchTemplate != "" {
+		if _, err := domain.FormatWorkBranch(v.WorkBranchTemplate, "DEMO-1", "Branch-Slug: example", time.Time{}); err != nil {
+			return err
+		}
+	}
 	if err := domain.ValidateWorkflowPreparation(v); err != nil {
 		return err
 	}

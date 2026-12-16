@@ -56,7 +56,7 @@ func TestSOPWorkBranchAutoDev(t *testing.T) {
 		{RepositoryID: "api", WorkBranch: "existing", RequireExistingWorkBranch: true},
 		{RepositoryID: "front", ReadOnly: true},
 	}
-	if err := e.assignSOPWorkBranches(context.Background(), ec, repos, "", now, nil); err != nil {
+	if err := e.assignSOPWorkBranches(context.Background(), ec, repos, "", "", now, nil); err != nil {
 		t.Fatal(err)
 	}
 	const want = "loop-autodev/DEMO-22-202701010005"
@@ -181,5 +181,78 @@ func TestSOPWorkBranchNamingStartsLeaseAfterGeneration(t *testing.T) {
 	}
 	if namedAt.IsZero() || run.CreatedAt.Before(namedAt) || run.LeaseUntil.Before(namedAt.Add(e.leaseTTL)) {
 		t.Fatalf("branch named at %v, run created at %v and leased until %v", namedAt, run.CreatedAt, run.LeaseUntil)
+	}
+}
+
+func TestSOPWorkBranchTemplate(t *testing.T) {
+	e, store := retryEngine(t)
+	project := domain.Project{ID: "demo", Key: "DEMO", Name: "Demo"}
+	if err := store.PutProject(project); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"api", "web"} {
+		def := domain.Repository{ID: id, Name: id, ProjectID: project.ID, DefaultBranch: "main"}
+		if id == "api" {
+			def.WorkBranchNaming = &domain.WorkBranchNaming{Mode: domain.WorkBranchNamingPrefix, Prefix: "loop-autodev/"}
+		}
+		if err := store.PutRepository(def); err != nil {
+			t.Fatal(err)
+		}
+	}
+	issue := domain.Issue{ID: "bug", ProjectID: project.ID, Number: 42, Title: "Bug", Description: "Branch-Slug: remove-old-alias\r\n\r\nDetails"}
+	if err := store.PutIssue(issue); err != nil {
+		t.Fatal(err)
+	}
+	ec := domain.TelemetryContext{ProjectID: project.ID, IssueID: issue.ID, IssueNumber: issue.Number}
+	now := time.Date(2026, 12, 31, 16, 5, 59, 0, time.UTC)
+	for template, want := range map[string]string{
+		"loop-autofix/{issue}-{slug}-{timestamp}":   "loop-autofix/DEMO-42-remove-old-alias-202701010005",
+		"loop-autoclear/{issue}-{slug}-{timestamp}": "loop-autoclear/DEMO-42-remove-old-alias-202701010005",
+		"docs/{timestamp}/{issue}":                  "docs/202701010005/DEMO-42",
+	} {
+		repos := []domain.RepositoryContext{
+			{RepositoryID: "api"}, {RepositoryID: "web"}, {RepositoryID: "web", ReadOnly: true},
+			{RepositoryID: "api", WorkBranch: "existing", RequireExistingWorkBranch: true},
+		}
+		if err := e.assignSOPWorkBranches(context.Background(), ec, repos, "", template, now, nil); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range repos[:2] {
+			if r.WorkBranch != want || !r.CreateNewWorkBranch || !gitBranchName(r.WorkBranch) {
+				t.Fatalf("template %q: %+v, want %s", template, r, want)
+			}
+		}
+		if repos[2].WorkBranch != "" || repos[3].WorkBranch != "existing" {
+			t.Fatalf("unexpected branch override: %+v", repos[2:])
+		}
+	}
+	const template = "task/{issue}-{slug}-{timestamp}"
+	for _, desc := range []string{"missing", "Details\nBranch-Slug: hidden", "Branch-Slug: bad/path", "Branch-Slug: bad--slug", "Branch-Slug: " + strings.Repeat("a", 49)} {
+		issue.Description = desc
+		if err := store.PutIssue(issue); err != nil {
+			t.Fatal(err)
+		}
+		repos := []domain.RepositoryContext{{RepositoryID: "api"}}
+		if err := e.assignSOPWorkBranches(context.Background(), ec, repos, "", template, now, nil); err == nil || repos[0].WorkBranch != "" {
+			t.Fatalf("accepted invalid branch description %q", desc)
+		}
+	}
+}
+
+func TestWorkflowWorkBranchTemplateValidation(t *testing.T) {
+	_, store := retryEngine(t)
+	wf := domain.WorkflowDefinition{ID: "branch-demo", Name: "Branch demo", SandboxProfileID: repo.DefaultSandboxProfileID}
+	for _, tmpl := range []string{"../{issue}-{timestamp}", "main", "task/{issue}-{bad}-{timestamp}", "task/{issue}-{slug}", "task/{issue}-$foo-{timestamp}"} {
+		wf.WorkBranchTemplate = tmpl
+		if err := store.PutWorkflow(wf); err == nil {
+			t.Fatalf("accepted invalid template: %q", tmpl)
+		}
+	}
+	wf.WorkBranchTemplate = "task/{issue}-{slug}-{timestamp}"
+	if err := store.PutWorkflow(wf); err != nil {
+		t.Fatal(err)
+	}
+	if saved, ok := store.Workflow(wf.ID); !ok || saved.WorkBranchTemplate != wf.WorkBranchTemplate {
+		t.Fatal("workflow did not retain its branch template")
 	}
 }

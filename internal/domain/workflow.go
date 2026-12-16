@@ -186,7 +186,8 @@ type WorkflowDefinition struct {
 	// AutoSelectSandbox resolves a sandbox for each new run in its target project.
 	AutoSelectSandbox bool `json:"autoSelectSandbox,omitempty"`
 	// BrowserVerification opts LOOP agents into preparing the built-in browser.
-	BrowserVerification bool `json:"browserVerification,omitempty"`
+	BrowserVerification bool   `json:"browserVerification,omitempty"`
+	WorkBranchTemplate  string `json:"workBranchTemplate,omitempty"`
 
 	ProjectCredentialIDs []string `json:"projectCredentialIds,omitempty"`
 	// MetricCategory 是受控的统计标签（需求开发/Bug 修复/…），用于交付指标归类。
