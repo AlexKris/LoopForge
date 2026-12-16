@@ -14,6 +14,9 @@ import (
 	"agentflow/internal/repo"
 )
 
+// Preserve prefix-only repositories that predate workflow templates.
+const legacyDevPrefix = "loop-autodev/"
+
 // SOPWorkBranchRequest contains the task and the repository's naming
 // instructions. The model needs neither repository access nor Git credentials.
 type SOPWorkBranchRequest struct {
@@ -41,15 +44,20 @@ func (e *Engine) assignSOPWorkBranches(ctx context.Context, ec domain.TelemetryC
 		return defaultWorkBranch(ec.IssueNumber, issueID, now)
 	})
 	// Resolve the project key once so all checkouts share one issue label.
-	templateBranch := sync.OnceValues(func() (string, error) {
+	issueLabel := sync.OnceValues(func() (string, error) {
 		project, found := e.repo.Project(ec.ProjectID)
 		if !found || strings.TrimSpace(project.Key) == "" || ec.IssueNumber <= 0 {
 			return "", fmt.Errorf("缺少项目标识或需求编号，无法生成工作分支")
 		}
-		label := fmt.Sprintf("%s-%d", project.Key, ec.IssueNumber)
+		return fmt.Sprintf("%s-%d", project.Key, ec.IssueNumber), nil
+	})
+	templateBranch := sync.OnceValues(func() (string, error) {
+		label, err := issueLabel()
+		if err != nil {
+			return "", err
+		}
 		if template == "" {
-			// Preserve the existing repository-based development rule.
-			return domain.FormatWorkBranch("loop-autodev/{issue}-{timestamp}", label, "", now)
+			return domain.FormatWorkBranch(legacyDevPrefix+"{issue}-{timestamp}", label, "", now)
 		}
 		var description string
 		if strings.Contains(template, "{slug}") {
@@ -63,6 +71,7 @@ func (e *Engine) assignSOPWorkBranches(ctx context.Context, ec domain.TelemetryC
 	})
 	for i := range repositories {
 		repository := &repositories[i]
+		repository.PendingDesignIssue = ""
 		if repository.ReadOnly || repository.AlignOnly || repository.RequireExistingWorkBranch ||
 			repository.CreateNewWorkBranch || strings.TrimSpace(repository.WorkBranch) != "" {
 			continue
@@ -74,9 +83,17 @@ func (e *Engine) assignSOPWorkBranches(ctx context.Context, ec domain.TelemetryC
 			}
 			continue
 		}
+		if strings.Contains(template, domain.DesignSlugPlaceholder) {
+			label, err := issueLabel()
+			if err != nil {
+				return err
+			}
+			repository.PendingDesignIssue, repository.ReadOnly = label, true
+			continue
+		}
 		rule := definition.WorkBranchNaming
 		if template != "" || (rule != nil && rule.Mode == domain.WorkBranchNamingPrefix &&
-			rule.Prefix == "loop-autodev/" && ec.IssueNumber > 0) {
+			rule.Prefix == legacyDevPrefix && ec.IssueNumber > 0) {
 			branch, err := templateBranch()
 			if err != nil {
 				return err

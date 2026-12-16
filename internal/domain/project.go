@@ -212,6 +212,9 @@ type RepositoryContext struct {
 	CloneURL          string `json:"cloneUrl,omitempty"`
 	BaseBranch        string `json:"baseBranch"`
 	WorkBranch        string `json:"workBranch,omitempty"`
+	// PendingDesignIssue freezes the issue key for a read-only baseline
+	// that becomes writable only after the design node succeeds.
+	PendingDesignIssue string `json:"pendingDesignIssue,omitempty"`
 	// RequireExistingWorkBranch resumes the named remote branch and forbids
 	// creating a replacement when that branch is missing.
 	RequireExistingWorkBranch bool   `json:"requireExistingWorkBranch,omitempty"`

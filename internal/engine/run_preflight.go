@@ -60,6 +60,9 @@ func (e *Engine) prepareWorkflowForRun(wf domain.WorkflowDefinition) (domain.Wor
 	if err != nil {
 		return wf, err
 	}
+	if err := e.validateDesignBranch(wf); err != nil {
+		return wf, err
+	}
 	return wf, validateWithStore(e.repo, wf)
 }
 

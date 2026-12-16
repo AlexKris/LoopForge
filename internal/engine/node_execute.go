@@ -763,6 +763,10 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	if current.UsesConversationWorkspace() {
 		checkoutCtx = runtime.WithSandboxGit(ctx, sb.Unwrap(), gitCredentials)
 	}
+	if err := e.assignDesignBranch(checkoutCtx, &current, node, sb); err != nil {
+		failNode(err, false)
+		return
+	}
 	repositoryFallback := ""
 	if err := sb.prepareRepositoriesOnce(func() error {
 		if !stagingCheckout {
