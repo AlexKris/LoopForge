@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,46 +31,6 @@ func TestDefaultWorkBranchKeepsUnrelatedRunsApart(t *testing.T) {
 
 func gitBranchName(name string) bool {
 	return exec.Command("git", "check-ref-format", "refs/heads/"+name).Run() == nil
-}
-
-func TestSOPWorkBranchAutoDev(t *testing.T) {
-	e, store := retryEngine(t)
-	project := domain.Project{ID: "branch-demo", Key: "DEMO", Name: "Branch demo"}
-	if err := store.PutProject(project); err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"api", "front", "legacy"} {
-		prefix := "loop-autodev/"
-		if id == "legacy" {
-			prefix = "feature-"
-		}
-		if err := store.PutRepository(domain.Repository{
-			ID: id, Name: id, ProjectID: project.ID, DefaultBranch: "main",
-			WorkBranchNaming: &domain.WorkBranchNaming{Mode: domain.WorkBranchNamingPrefix, Prefix: prefix},
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	now := time.Date(2026, 12, 31, 16, 5, 59, 0, time.UTC)
-	ec := domain.TelemetryContext{ProjectID: project.ID, IssueNumber: 22}
-	repos := []domain.RepositoryContext{
-		{RepositoryID: "api"}, {RepositoryID: "front"}, {RepositoryID: "legacy"},
-		{RepositoryID: "api", WorkBranch: "existing", RequireExistingWorkBranch: true},
-		{RepositoryID: "front", ReadOnly: true},
-	}
-	if err := e.assignSOPWorkBranches(context.Background(), ec, repos, "", "", now, nil); err != nil {
-		t.Fatal(err)
-	}
-	const want = "loop-autodev/DEMO-22-202701010005"
-	for _, r := range repos[:2] {
-		if r.WorkBranch != want || !r.CreateNewWorkBranch || !gitBranchName(r.WorkBranch) {
-			t.Fatalf("unexpected generated branch: %+v", r)
-		}
-	}
-	legacy := "feature-fix-issue-22-" + now.Local().Format("20060102-1504")
-	if repos[2].WorkBranch != legacy || repos[3].WorkBranch != "existing" || repos[4].WorkBranch != "" {
-		t.Fatalf("other branch selections changed: %+v", repos[2:])
-	}
 }
 
 func TestSOPWorkBranchNamingRetriesAnExistingRemoteName(t *testing.T) {
@@ -184,71 +146,92 @@ func TestSOPWorkBranchNamingStartsLeaseAfterGeneration(t *testing.T) {
 	}
 }
 
-func TestSOPWorkBranchTemplate(t *testing.T) {
+func TestSOPWorkBranchTemplateWithUserAndMixedRepositories(t *testing.T) {
 	e, store := retryEngine(t)
-	project := domain.Project{ID: "demo", Key: "DEMO", Name: "Demo"}
+	project := domain.Project{ID: "demo", Key: "PRJA", Name: "Demo"}
 	if err := store.PutProject(project); err != nil {
 		t.Fatal(err)
 	}
+	user := domain.User{ID: 101, LoginName: "yanglingxiao", ChineseName: "YLX"}
+	if err := store.PutUser(user); err != nil {
+		t.Fatal(err)
+	}
 	for _, id := range []string{"api", "web"} {
-		def := domain.Repository{ID: id, Name: id, ProjectID: project.ID, DefaultBranch: "main"}
-		if id == "api" {
-			def.WorkBranchNaming = &domain.WorkBranchNaming{Mode: domain.WorkBranchNamingPrefix, Prefix: "loop-autodev/"}
+		def := domain.Repository{
+			ID: id, Name: id, ProjectID: project.ID, DefaultBranch: "main",
+			WorkBranchNaming: &domain.WorkBranchNaming{Mode: domain.WorkBranchNamingPrefix, Prefix: "loop-autodev/"},
 		}
 		if err := store.PutRepository(def); err != nil {
 			t.Fatal(err)
 		}
 	}
-	issue := domain.Issue{ID: "bug", ProjectID: project.ID, Number: 42, Title: "Bug", Description: "Branch-Slug: remove-old-alias\r\n\r\nDetails"}
+	issue := domain.Issue{
+		ID: "bug", ProjectID: project.ID, Number: 26, Title: "Bug",
+		Description: "\uFEFF\n\nbranch-slug: remove-old-alias\r\n\r\nDetails",
+	}
 	if err := store.PutIssue(issue); err != nil {
 		t.Fatal(err)
 	}
-	ec := domain.TelemetryContext{ProjectID: project.ID, IssueID: issue.ID, IssueNumber: issue.Number}
-	now := time.Date(2026, 12, 31, 16, 5, 59, 0, time.UTC)
+	ec := domain.TelemetryContext{ProjectID: project.ID, IssueID: issue.ID, IssueNumber: issue.Number, ResponsibleUserID: user.ID}
+	now := time.Date(2026, 12, 16, 16, 50, 59, 0, time.Local)
+	stamp := now.In(time.Local).Format("200601021504")
+
 	for template, want := range map[string]string{
-		"loop-autofix/{issue}-{slug}-{timestamp}":   "loop-autofix/DEMO-42-remove-old-alias-202701010005",
-		"loop-autoclear/{issue}-{slug}-{timestamp}": "loop-autoclear/DEMO-42-remove-old-alias-202701010005",
-		"docs/{timestamp}/{issue}":                  "docs/202701010005/DEMO-42",
+		"loop-autodev/{number}-{timestamp}-{user}":          "loop-autodev/26-" + stamp + "-yanglingxiao",
+		"loop-autofix/{number}-{slug}-{timestamp}-{user}":   "loop-autofix/26-remove-old-alias-" + stamp + "-yanglingxiao",
+		"loop-autoclear/{number}-{slug}-{timestamp}-{user}": "loop-autoclear/26-remove-old-alias-" + stamp + "-yanglingxiao",
+		"dev/{project}/{issue}-{timestamp}":                 "dev/PRJA/PRJA-26-" + stamp,
 	} {
 		repos := []domain.RepositoryContext{
-			{RepositoryID: "api"}, {RepositoryID: "web"}, {RepositoryID: "web", ReadOnly: true},
-			{RepositoryID: "api", WorkBranch: "existing", RequireExistingWorkBranch: true},
+			{RepositoryID: "api"},
+			{RepositoryID: "web"},
+			{RepositoryID: "web", ReadOnly: true},
+			{RepositoryID: "api", WorkBranch: "existing-branch", RequireExistingWorkBranch: true},
 		}
 		if err := e.assignSOPWorkBranches(context.Background(), ec, repos, "", template, now, nil); err != nil {
-			t.Fatal(err)
+			t.Fatalf("template %q failed: %v", template, err)
 		}
 		for _, r := range repos[:2] {
 			if r.WorkBranch != want || !r.CreateNewWorkBranch || !gitBranchName(r.WorkBranch) {
 				t.Fatalf("template %q: %+v, want %s", template, r, want)
 			}
 		}
-		if repos[2].WorkBranch != "" || repos[3].WorkBranch != "existing" {
-			t.Fatalf("unexpected branch override: %+v", repos[2:])
+		if repos[2].WorkBranch != "" || !repos[2].ReadOnly {
+			t.Fatalf("readonly repo altered: %+v", repos[2])
+		}
+		if repos[3].WorkBranch != "existing-branch" || !repos[3].RequireExistingWorkBranch || repos[3].CreateNewWorkBranch {
+			t.Fatalf("existing-branch repo altered: %+v", repos[3])
 		}
 	}
-	const template = "task/{issue}-{slug}-{timestamp}"
-	for _, desc := range []string{"missing", "Details\nBranch-Slug: hidden", "Branch-Slug: bad/path", "Branch-Slug: bad--slug", "Branch-Slug: " + strings.Repeat("a", 49)} {
-		issue.Description = desc
-		if err := store.PutIssue(issue); err != nil {
-			t.Fatal(err)
-		}
-		repos := []domain.RepositoryContext{{RepositoryID: "api"}}
-		if err := e.assignSOPWorkBranches(context.Background(), ec, repos, "", template, now, nil); err == nil || repos[0].WorkBranch != "" {
-			t.Fatalf("accepted invalid branch description %q", desc)
-		}
+
+	// Empty template follows repository prefix rule without any hardcoded loop-autodev magic.
+	repos := []domain.RepositoryContext{{RepositoryID: "api"}}
+	if err := e.assignSOPWorkBranches(context.Background(), ec, repos, "", "", now, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantLegacyPrefix := "loop-autodev/requirement-26-" + now.In(time.Local).Format("20060102-1504")
+	if repos[0].WorkBranch != wantLegacyPrefix {
+		t.Fatalf("empty template got %q, want %q", repos[0].WorkBranch, wantLegacyPrefix)
 	}
 }
 
 func TestWorkflowWorkBranchTemplateValidation(t *testing.T) {
 	_, store := retryEngine(t)
 	wf := domain.WorkflowDefinition{ID: "branch-demo", Name: "Branch demo", SandboxProfileID: repo.DefaultSandboxProfileID}
-	for _, tmpl := range []string{"../{issue}-{timestamp}", "main", "task/{issue}-{bad}-{timestamp}", "task/{issue}-{slug}", "task/{issue}-$foo-{timestamp}", "task/{issue}-{slug}-{designSlug}-{timestamp}"} {
+	for _, tmpl := range []string{
+		"../{number}-{timestamp}",
+		"main",
+		"task/{number}-{bad}-{timestamp}",
+		"task/{project}-{user}",
+		"task/{issue}-{designSlug}-{timestamp}",
+		"task/{number}-$foo-{timestamp}",
+	} {
 		wf.WorkBranchTemplate = tmpl
 		if err := store.PutWorkflow(wf); err == nil {
 			t.Fatalf("accepted invalid template: %q", tmpl)
 		}
 	}
-	wf.WorkBranchTemplate = "task/{issue}-{slug}-{timestamp}"
+	wf.WorkBranchTemplate = "loop-autodev/{number}-{timestamp}-{user}"
 	if err := store.PutWorkflow(wf); err != nil {
 		t.Fatal(err)
 	}
@@ -257,152 +240,119 @@ func TestWorkflowWorkBranchTemplateValidation(t *testing.T) {
 	}
 }
 
-func TestDesignBranchAfterApproval(t *testing.T) {
+func TestTemplateRejectsExistingRemoteBranchBeforeCreatingRun(t *testing.T) {
 	e, store := retryEngine(t)
-	e.ConfigureExecution("design", "design-host", time.Minute, true)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := e.Drain(ctx); err != nil {
-			t.Error(err)
-		}
-	})
-	project := domain.Project{ID: "design-demo", Key: "DEMO", Name: "Demo"}
+	e.ConfigureExecution("tmpl-remote", "test", time.Minute, false)
+	project := domain.Project{ID: "p1", Key: "PRJA", Name: "P1"}
 	if err := store.PutProject(project); err != nil {
 		t.Fatal(err)
 	}
-	var repos []domain.RepositoryContext
-	for _, id := range []string{"api", "web"} {
-		source := t.TempDir()
-		base := "trunk-" + id
-		testGit(t, source, "init", "-b", base)
-		testGit(t, source, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "base")
-		remote := filepath.Join(t.TempDir(), "origin.git")
-		testGit(t, source, "clone", "--bare", ".", remote)
-		if err := store.PutRepository(domain.Repository{ID: id, Name: id, ProjectID: project.ID, CloneURL: remote, DefaultBranch: base}); err != nil {
+	user := domain.User{ID: 102, LoginName: "alice"}
+	if err := store.PutUser(user); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build two bare remotes; only remote2 already has the target branch.
+	makeRemote := func(extraBranch string) string {
+		src := t.TempDir()
+		testGit(t, src, "init", "-b", "main")
+		testGit(t, src, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "base")
+		if extraBranch != "" {
+			testGit(t, src, "branch", extraBranch)
+		}
+		bare := filepath.Join(t.TempDir(), "origin.git")
+		testGit(t, src, "clone", "--bare", ".", bare)
+		return bare
+	}
+	const colliding = "loop-autodev/26-alice"
+	r1 := makeRemote("")
+	r2 := makeRemote(colliding)
+	for _, def := range []domain.Repository{
+		{ID: "repo-1", Name: "repo-1", ProjectID: project.ID, CloneURL: r1, DefaultBranch: "main"},
+		{ID: "repo-2", Name: "repo-2", ProjectID: project.ID, CloneURL: r2, DefaultBranch: "main"},
+	} {
+		if err := store.PutRepository(def); err != nil {
 			t.Fatal(err)
 		}
-		repos = append(repos, domain.RepositoryContext{RepositoryID: id, Name: id, WorkspaceDir: id, CloneURL: remote, BaseBranch: base})
 	}
 	wf := domain.WorkflowDefinition{
-		ID: "design-demo", ProjectID: project.ID, Name: "Example", SandboxProfileID: repo.TestNativeSandboxID,
-		WorkBranchTemplate: "work/{issue}-{designSlug}-{timestamp}",
-		Nodes: []domain.WorkflowNode{
-			{ID: "plan", Name: "Plan", Type: "script", ScriptLanguage: "shell", Script: `set -eu
-test -z "$AGENTFLOW_WORK_BRANCHES"
-printf 'Branch-Slug: align-export-dates\n\n# Design\n' >design.md`, ArtifactOutputs: []domain.ArtifactContract{{Name: "design", Path: "design.md", Required: true}}},
-			{ID: "review", Name: "Review", Type: "approval"},
-			{ID: "build", Name: "Build", Type: "script", ScriptLanguage: "shell", Script: `set -eu
-work=$(git -C api branch --show-current)
-test "$work" = "$(git -C web branch --show-current)"
-case "$work" in work/DEMO-42-align-export-dates-*) ;; *) exit 1;; esac
-test "$(printf '%s\n' "$AGENTFLOW_WORK_BRANCHES" | cut -f2 | sort -u)" = "$work"`},
-		},
-		Edges: []domain.WorkflowEdge{{ID: "a", Source: "plan", Target: "review", When: "success"}, {ID: "b", Source: "review", Target: "build", When: "success"}},
+		ID: "wf-tmpl-remote", Name: "Template remote check", SandboxProfileID: repo.DefaultSandboxProfileID,
+		WorkBranchTemplate: "loop-autodev/{number}-{user}",
+		Nodes:              []domain.WorkflowNode{{ID: "step", Name: "Step", Type: "script", Script: "true"}},
 	}
 	if err := store.PutWorkflow(wf); err != nil {
 		t.Fatal(err)
 	}
-	run, err := e.StartWithRepositoriesContext(wf.ID, "test", repos, domain.TelemetryContext{ProjectID: project.ID, IssueNumber: 42})
-	if err != nil {
-		t.Fatal(err)
+	run, err := e.StartWithRepositoriesContext(wf.ID, "test", []domain.RepositoryContext{
+		{RepositoryID: "repo-1", Name: "repo-1", CloneURL: r1, BaseBranch: "main"},
+		{RepositoryID: "repo-2", Name: "repo-2", CloneURL: r2, BaseBranch: "main"},
+	}, domain.TelemetryContext{ProjectID: project.ID, IssueNumber: 26, ResponsibleUserID: user.ID})
+	if !errors.Is(err, gitwork.ErrWorkBranchExists) || run.ID != "" {
+		t.Fatalf("expected ErrWorkBranchExists with no run created, got run=%q err=%v", run.ID, err)
 	}
-	ready := func(r domain.Run) bool { return r.Status == "waiting" || domain.TerminalRunStatus(r.Status) }
-	waiting := waitRun(t, store, run.ID, 30*time.Second, ready)
-	if waiting.Nodes["review"].Status != "waiting_approval" || workBranchManifest(waiting.Repositories) != "" {
-		t.Fatalf("before approval: %s %s %s", waiting.Status, waiting.Nodes["plan"].Error, workBranchManifest(waiting.Repositories))
-	}
-	// Changing the catalog must not rename an in-flight run.
-	wf, _ = store.Workflow(wf.ID)
-	wf.WorkBranchTemplate = "changed/{issue}-{timestamp}"
-	if err := store.PutWorkflow(wf); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Approve(run.ID, "review", "approved for local fixture"); err != nil {
-		t.Fatal(err)
-	}
-	done := waitRun(t, store, run.ID, 30*time.Second, ready)
-	if done.Status != "succeeded" {
-		t.Fatalf("%s: %s %s", done.Status, done.Nodes["build"].Error, done.Nodes["build"].Output)
-	}
-	branch := done.Repository.WorkBranch
-	if !strings.HasPrefix(branch, "work/DEMO-42-align-export-dates-") || !gitBranchName(branch) {
-		t.Fatalf("wrong branch %q", branch)
-	}
-	for _, r := range done.Repositories {
-		if !r.CreateNewWorkBranch || r.ReadOnly || r.WorkBranch != branch {
-			t.Fatalf("invalid repository: %+v", r)
-		}
+	if runs := store.Runs(); len(runs) != 0 {
+		t.Fatalf("colliding template start persisted orphan runs: %d", len(runs))
 	}
 }
 
-func TestDesignBranchChecksAndRetries(t *testing.T) {
+func TestTwoPhaseGuardBlocksConcurrentSameBranchAndSharedCloneURL(t *testing.T) {
 	e, store := retryEngine(t)
-	project := domain.Project{ID: "sample", Key: "DEMO", Name: "Sample"}
-	if err := store.PutProject(project); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.PutRepository(domain.Repository{ID: "web", Name: "web", ProjectID: project.ID, DefaultBranch: "main"}); err != nil {
-		t.Fatal(err)
-	}
-	template := "task/{issue}-{designSlug}-{timestamp}"
-	plan := domain.WorkflowNode{ID: "plan", Name: "Plan", Type: "agent", ArtifactOutputs: []domain.ArtifactContract{{Name: "design", Path: "design.md", Required: true}}}
-	build := domain.WorkflowNode{ID: "build", Name: "Build", Type: "agent"}
-	wf := domain.WorkflowDefinition{ID: "test", WorkBranchTemplate: template, Nodes: []domain.WorkflowNode{plan, build}}
-	if err := e.validateDesignBranch(wf); err == nil {
-		t.Fatal("parallel entry allowed")
-	}
-	wf.Edges = []domain.WorkflowEdge{{Source: "plan", Target: "build", When: "success"}}
-	if err := e.validateDesignBranch(wf); err != nil {
-		t.Fatal(err)
-	}
-	ec := domain.TelemetryContext{ProjectID: project.ID, IssueNumber: 43}
-	repos := []domain.RepositoryContext{{RepositoryID: "web"}, {RepositoryID: "web", ReadOnly: true}, {RepositoryID: "web", WorkBranch: "existing", RequireExistingWorkBranch: true}}
-	if err := e.assignSOPWorkBranches(context.Background(), ec, repos, "", template, time.Now(), nil); err != nil {
-		t.Fatal(err)
-	}
-	if !repos[0].ReadOnly || repos[0].WorkBranch != "" || repos[1].PendingDesignIssue != "" || repos[2].WorkBranch != "existing" {
-		t.Fatalf("unexpected checkouts: %+v", repos)
-	}
-	run := domain.Run{ID: "defer-demo", WorkflowID: wf.ID, WorkflowSnapshot: wf, ExecutionContext: ec, Repository: repos[0], Repositories: repos, Status: "running", CreatedAt: time.Now().UTC(),
-		Nodes: map[string]*domain.NodeRun{"plan": {NodeID: "plan", Status: "waiting_approval", Attempt: 2}, "build": {NodeID: "build", Status: "running", Attempt: 1}}}
-	if prompt := renderPromptSpec(wf, plan, "Plan the change", run); !strings.Contains(prompt, "Branch-Slug:") {
-		t.Fatal("no design slug instruction")
-	}
-	env := &runEnvironment{repositoriesPrepared: true}
-	refuse := func() {
-		t.Helper()
-		if err := e.assignDesignBranch(context.Background(), &run, build, env); err == nil || run.Repository.WorkBranch != "" || !env.repositoriesPrepared {
-			t.Fatal("design did not block branch assignment")
+	e.ConfigureExecution("tmpl-race", "test", time.Minute, false)
+	for _, p := range []domain.Project{
+		{ID: "proj-a", Key: "PRJA", Name: "A"},
+		{ID: "proj-b", Key: "PRJB", Name: "B"},
+	} {
+		if err := store.PutProject(p); err != nil {
+			t.Fatal(err)
 		}
 	}
-	refuse()
-	run.Nodes["plan"].Status = "succeeded"
-	run.Artifacts = []domain.Artifact{newArtifact(run.ID, "plan", 1, "design", "design.md", "text/markdown", []byte("Branch-Slug: stale"))}
-	refuse()
-	run.Artifacts = append(run.Artifacts, newArtifact(run.ID, "plan", 2, "design", "design.md", "text/markdown", []byte("Branch-Slug: bad/slug")))
-	if err := store.PutRun(run); err != nil {
+	user := domain.User{ID: 103, LoginName: "yanglingxiao"}
+	if err := store.PutUser(user); err != nil {
 		t.Fatal(err)
 	}
-	refuse()
-	run.Nodes["plan"].Attempt = 3
-	run.Artifacts = append(run.Artifacts, newArtifact(run.ID, "plan", 3, "design", "design.md", "text/markdown", []byte("Branch-Slug: fix-clock")))
-	if err := store.PutRun(run); err != nil {
+	// Two projects referencing the same Git repository via HTTPS vs SSH.
+	if err := store.PutRepository(domain.Repository{
+		ID: "repo-a", Name: "shared-a", ProjectID: "proj-a",
+		CloneURL: "https://gitlab.example.com/team/shared.git", DefaultBranch: "main",
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.assignDesignBranch(context.Background(), &run, build, env); err != nil {
+	if err := store.PutRepository(domain.Repository{
+		ID: "repo-b", Name: "shared-b", ProjectID: "proj-b",
+		CloneURL: "ssh://git@gitlab.example.com:6622/team/shared.git", DefaultBranch: "main",
+	}); err != nil {
 		t.Fatal(err)
 	}
-	branch := run.Repository.WorkBranch
-	if env.repositoriesPrepared || !strings.HasPrefix(branch, "task/DEMO-43-fix-clock-") || !run.Repositories[1].ReadOnly || run.Repositories[2].WorkBranch != "existing" {
-		t.Fatalf("unexpected assignment: %+v", run.Repositories)
+	wf := domain.WorkflowDefinition{
+		ID: "wf-shared-guard", Name: "Shared guard", SandboxProfileID: repo.DefaultSandboxProfileID,
+		WorkBranchTemplate: "loop-autodev/{number}-{user}",
+		Nodes:              []domain.WorkflowNode{{ID: "step", Name: "Step", Type: "script", Script: "true"}},
 	}
-	saved, ok := store.RunProgress(run.ID)
-	if !ok || saved.Repository.WorkBranch != branch {
-		t.Fatal("branch was not persisted")
+	if err := store.PutWorkflow(wf); err != nil {
+		t.Fatal(err)
 	}
-	env.repositoriesPrepared = true
-	if err := e.assignDesignBranch(context.Background(), &saved, build, env); err != nil || !env.repositoriesPrepared || saved.Repository.WorkBranch != branch {
-		t.Fatalf("retry renamed a branch: %v", err)
+
+	// Concurrent starts targeting the same canonical remote + branch: exactly one succeeds.
+	var winners atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			proj, repoID, cloneURL := "proj-a", "repo-a", "https://gitlab.example.com/team/shared.git"
+			if idx%2 == 1 {
+				proj, repoID, cloneURL = "proj-b", "repo-b", "ssh://git@gitlab.example.com:6622/team/shared.git"
+			}
+			_, err := e.StartWithRepositoriesContext(wf.ID, "concurrent", []domain.RepositoryContext{
+				{RepositoryID: repoID, Name: repoID, CloneURL: cloneURL, BaseBranch: "main"},
+			}, domain.TelemetryContext{ProjectID: proj, IssueNumber: 26, ResponsibleUserID: user.ID})
+			if err == nil {
+				winners.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if winners.Load() != 1 {
+		t.Fatalf("expected exactly 1 concurrent winner for same canonical remote+branch, got %d", winners.Load())
 	}
 }

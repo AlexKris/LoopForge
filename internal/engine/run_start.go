@@ -297,6 +297,10 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 		}
 		r.OwnerInstanceID, r.Generation, r.LeaseUntil = instanceID, 1, time.Now().UTC().Add(ttl)
 	}
+	unlockBranches, err := e.acquireWorkBranchCreationLock(repositories)
+	if err != nil {
+		return domain.Run{}, err
+	}
 	// Control plane persists an unowned running row. The worker claims it
 	// through ResumeInterruptedRuns. Combined instances still insert already
 	// leased so another process cannot start a second execute() on the same run.
@@ -305,6 +309,7 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 	} else {
 		err = e.repo.PutRun(r)
 	}
+	unlockBranches()
 	if err != nil {
 		return domain.Run{}, err
 	}

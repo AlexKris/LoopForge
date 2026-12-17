@@ -1281,7 +1281,7 @@ Object.assign(window.LF_I18N_EN, {
   "请输入有效的环境变量名（以字母或下划线开头，仅含字母、数字、下划线）": "Enter a valid variable name (start with a letter or underscore; letters, digits, and underscores only)",
   "请填写凭据值": "Enter a secret value",
   "工作分支模板": "Work branch template",
-  "留空沿用仓库规则。模板须包含 {issue} 和 {timestamp}（北京时间，精确到分钟）。可选 {slug} 读取需求描述，或 {designSlug} 在设计通过后读取 design.md。短描述写在对应文件或描述首行，格式为 Branch-Slug: fix-example（最多 48 位）。": "Leave blank for repository rules. Include {issue} and {timestamp} (UTC+8, minute precision). Use {slug} for the issue description or {designSlug} for design.md after approval. Start the source with Branch-Slug: fix-example (48 characters max).",
+  "留空沿用仓库规则。支持 {project}、{number}、{issue}、{slug}、{timestamp}（本地时间，精确到分钟）、{user}，至少包含 {timestamp}、{number} 或 {issue} 之一。使用 {slug} 时须在需求描述首行填写 Branch-Slug: fix-example（最多 48 位）。": "Leave blank to follow repository rules. Supports {project}, {number}, {issue}, {slug}, {timestamp} (local time, minute precision), and {user}; include at least one of {timestamp}, {number}, or {issue}. When using {slug}, put Branch-Slug: fix-example on the first non-empty line of the issue description (48 characters max).",
   "工作分支命名": "Work branch naming",
   "按前缀生成": "Generate with prefix",
   "AI 生成": "Generate with AI",

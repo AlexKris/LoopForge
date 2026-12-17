@@ -745,7 +745,7 @@ func (r *CatalogRepo) putWorkflow(v domain.WorkflowDefinition, publishing bool) 
 	}
 	v.WorkBranchTemplate = strings.TrimSpace(v.WorkBranchTemplate)
 	if v.WorkBranchTemplate != "" {
-		if _, err := domain.FormatWorkBranch(v.WorkBranchTemplate, "DEMO-1", "Branch-Slug: example", time.Time{}); err != nil {
+		if err := domain.ValidateWorkBranchTemplate(v.WorkBranchTemplate); err != nil {
 			return err
 		}
 	}

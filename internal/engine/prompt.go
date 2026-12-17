@@ -61,17 +61,13 @@ func applyPromptPlaceholders(st *repo.Store, wf domain.WorkflowDefinition, node 
 			}
 			prompt += fmt.Sprintf(lang.Text("\n- %s 在 `%s`，工作分支 `%s`，PR/MR 目标分支 `%s`。", "\n- %s is in `%s`, using work branch `%s` and PR/MR target `%s`."), repository.Name, dir, repository.WorkBranch, repositoryBaseBranch(repository))
 		}
-	} else if pendingDesignIssue(run) == "" && (len(repositories) > 1 || run.Repository.CreateNewWorkBranch) {
+	} else if len(repositories) > 1 || run.Repository.CreateNewWorkBranch {
 		prompt += lang.Text("\n\n## 仓库工作分支\n\n使用各仓库已分配的工作分支作为 PR/MR 的源分支。", "\n\n## Repository work branches\n\nUse the assigned work branch of each repository as the PR/MR source.")
 		for _, repository := range repositories {
 			if !repository.ReadOnly && repository.WorkBranch != "" {
 				prompt += fmt.Sprintf(lang.Text("\n- %s 在 %q，工作分支 %q，PR/MR 目标分支 %q。", "\n- %s is in %q, using work branch %q and PR/MR target %q."), repository.Name, repository.WorkspaceDir, repository.WorkBranch, repositoryBaseBranch(repository))
 			}
 		}
-	}
-	if pendingDesignIssue(run) != "" {
-		prompt += lang.Text("\n\n## 设计交付\n\n只读已检出的代码，不修改业务文件或操作分支。design.md 首行必须为 Branch-Slug: fix-export-dates（示例，替换为本次需求的英文短描述）。限 48 位，以小写字母开头，只用小写英文、数字和单连字符。其余正文另起行。设计通过后由平台创建工作分支。",
-			"\n\n## Design handoff\n\nInspect the baseline without editing code or managing branches. Begin design.md with Branch-Slug: fix-export-dates, replacing the example with a short English slug for this task. Use up to 48 lowercase letters, digits and single hyphens, starting with a letter. Put the design on subsequent lines. The platform creates the branch after approval.")
 	}
 	pipelineURL := lang.Text("未配置 Pipeline", "No pipeline is configured")
 	if run.Repository.PipelineURLPattern != "" {

@@ -2,14 +2,12 @@ package domain
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
 
 const (
-	DesignSlugPlaceholder   = "{designSlug}"
 	DefaultWorkBranchPrefix = "feature/"
 	WorkBranchNamingPrefix  = "prefix"
 	WorkBranchNamingAI      = "ai"
@@ -55,42 +53,6 @@ func (n WorkBranchNaming) Normalize() (WorkBranchNaming, error) {
 		return WorkBranchNaming{}, fmt.Errorf("工作分支命名方式必须是 prefix 或 ai")
 	}
 	return n, nil
-}
-
-var (
-	workBranchPattern = regexp.MustCompile(`^[a-zA-Z0-9_./-]+$`)
-	branchSlugPattern = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
-)
-
-// FormatWorkBranch accepts a slug from the issue or the approved design.
-// Neither source can supply the prefix, issue key or timestamp.
-func FormatWorkBranch(template, issue, source string, now time.Time) (string, error) {
-	if !strings.Contains(template, "{issue}") || !strings.Contains(template, "{timestamp}") {
-		return "", fmt.Errorf("工作分支模板必须包含 {issue} 和 {timestamp}")
-	}
-	var slug string
-	fromIssue, fromDesign := strings.Contains(template, "{slug}"), strings.Contains(template, DesignSlugPlaceholder)
-	if fromIssue && fromDesign {
-		return "", fmt.Errorf("工作分支模板不能同时使用 {slug} 和 {designSlug}")
-	}
-	if fromIssue || fromDesign {
-		line, _, _ := strings.Cut(strings.TrimSpace(source), "\n")
-		value, ok := strings.CutPrefix(line, "Branch-Slug:")
-		slug = strings.TrimSpace(value)
-		if !ok || len(slug) > 48 || !branchSlugPattern.MatchString(slug) {
-			where := "需求描述"
-			if fromDesign {
-				where = "design.md"
-			}
-			return "", fmt.Errorf("请在 %s 首行填写 Branch-Slug: fix-example，限 48 位小写英文、数字和连字符，以字母开头", where)
-		}
-	}
-	stamp := now.In(time.FixedZone("UTC+8", 8*60*60)).Format("200601021504")
-	branch := strings.NewReplacer("{issue}", issue, "{timestamp}", stamp, "{slug}", slug, DesignSlugPlaceholder, slug).Replace(template)
-	if len(branch) > 255 || !workBranchPattern.MatchString(branch) || !ValidNewWorkBranchName(branch) {
-		return "", fmt.Errorf("工作分支模板无效，请检查占位符、长度和 Git 分支名")
-	}
-	return branch, nil
 }
 
 // ValidGitBranchName accepts literal branch names, excluding revisions and

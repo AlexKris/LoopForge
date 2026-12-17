@@ -14,9 +14,6 @@ import (
 	"agentflow/internal/repo"
 )
 
-// Preserve prefix-only repositories that predate workflow templates.
-const legacyDevPrefix = "loop-autodev/"
-
 // SOPWorkBranchRequest contains the task and the repository's naming
 // instructions. The model needs neither repository access nor Git credentials.
 type SOPWorkBranchRequest struct {
@@ -30,6 +27,7 @@ type SOPWorkBranchRequest struct {
 }
 
 func (e *Engine) assignSOPWorkBranches(ctx context.Context, ec domain.TelemetryContext, repositories []domain.RepositoryContext, input, template string, now time.Time, candidates []autoAssignCandidate) error {
+	template = strings.TrimSpace(template)
 	issueID := strings.TrimSpace(ec.IssueID)
 	getIssue := sync.OnceValues(func() (domain.Issue, bool) {
 		if issueID == "" {
@@ -43,35 +41,38 @@ func (e *Engine) assignSOPWorkBranches(ctx context.Context, ec domain.TelemetryC
 		}
 		return defaultWorkBranch(ec.IssueNumber, issueID, now)
 	})
-	// Resolve the project key once so all checkouts share one issue label.
-	issueLabel := sync.OnceValues(func() (string, error) {
-		project, found := e.repo.Project(ec.ProjectID)
-		if !found || strings.TrimSpace(project.Key) == "" || ec.IssueNumber <= 0 {
-			return "", fmt.Errorf("缺少项目标识或需求编号，无法生成工作分支")
-		}
-		return fmt.Sprintf("%s-%d", project.Key, ec.IssueNumber), nil
-	})
 	templateBranch := sync.OnceValues(func() (string, error) {
-		label, err := issueLabel()
-		if err != nil {
-			return "", err
+		vars := domain.WorkBranchTemplateVars{
+			IssueNumber: ec.IssueNumber,
+			Now:         now,
 		}
-		if template == "" {
-			return domain.FormatWorkBranch(legacyDevPrefix+"{issue}-{timestamp}", label, "", now)
+		if strings.Contains(template, "{project}") || strings.Contains(template, "{issue}") {
+			project, found := e.repo.Project(ec.ProjectID)
+			if !found || strings.TrimSpace(project.Key) == "" {
+				return "", fmt.Errorf("缺少项目标识，无法生成工作分支")
+			}
+			vars.ProjectKey = project.Key
 		}
-		var description string
 		if strings.Contains(template, "{slug}") {
 			issue, found := getIssue()
-			if !found || issue.ProjectID != ec.ProjectID || issue.Number != ec.IssueNumber {
-				return "", fmt.Errorf("未找到匹配的需求，无法生成工作分支")
+			if !found || (ec.ProjectID != "" && issue.ProjectID != ec.ProjectID) || (ec.IssueNumber > 0 && issue.Number != ec.IssueNumber) {
+				return "", fmt.Errorf("未找到匹配的需求，无法提取工作分支短描述")
 			}
-			description = issue.Description
+			vars.SlugSource = issue.Description
 		}
-		return domain.FormatWorkBranch(template, label, description, now)
+		if strings.Contains(template, "{user}") {
+			user, found := e.repo.User(ec.ResponsibleUserID)
+			if !found || strings.TrimSpace(user.LoginName) == "" {
+				return "", fmt.Errorf("缺少责任人登录名，无法生成工作分支")
+			}
+			vars.UserLogin = user.LoginName
+		}
+		return domain.FormatWorkBranchTemplate(template, vars)
 	})
+	var templateTargets []int
+	var templateTargetBranch string
 	for i := range repositories {
 		repository := &repositories[i]
-		repository.PendingDesignIssue = ""
 		if repository.ReadOnly || repository.AlignOnly || repository.RequireExistingWorkBranch ||
 			repository.CreateNewWorkBranch || strings.TrimSpace(repository.WorkBranch) != "" {
 			continue
@@ -83,17 +84,7 @@ func (e *Engine) assignSOPWorkBranches(ctx context.Context, ec domain.TelemetryC
 			}
 			continue
 		}
-		if strings.Contains(template, domain.DesignSlugPlaceholder) {
-			label, err := issueLabel()
-			if err != nil {
-				return err
-			}
-			repository.PendingDesignIssue, repository.ReadOnly = label, true
-			continue
-		}
-		rule := definition.WorkBranchNaming
-		if template != "" || (rule != nil && rule.Mode == domain.WorkBranchNamingPrefix &&
-			rule.Prefix == legacyDevPrefix && ec.IssueNumber > 0) {
+		if template != "" {
 			branch, err := templateBranch()
 			if err != nil {
 				return err
@@ -101,9 +92,11 @@ func (e *Engine) assignSOPWorkBranches(ctx context.Context, ec domain.TelemetryC
 			if err := validateSOPWorkBranch(branch, *repository, definition); err != nil {
 				return fmt.Errorf("仓库 %q 的工作分支生成失败：%w", definition.Name, err)
 			}
-			repository.WorkBranch, repository.CreateNewWorkBranch = branch, true
+			templateTargetBranch = branch
+			templateTargets = append(templateTargets, i)
 			continue
 		}
+		rule := definition.WorkBranchNaming
 		if rule == nil {
 			continue
 		}
@@ -138,7 +131,42 @@ func (e *Engine) assignSOPWorkBranches(ctx context.Context, ec domain.TelemetryC
 		repository.WorkBranch = branch
 		repository.CreateNewWorkBranch = naming.Mode == domain.WorkBranchNamingAI || naming.Prefix != domain.DefaultWorkBranchPrefix
 	}
+	if len(templateTargets) > 0 {
+		if err := e.checkTemplateWorkBranchCollisions(ctx, ec.ResponsibleUserID, repositories, templateTargets, templateTargetBranch); err != nil {
+			return err
+		}
+		for _, idx := range templateTargets {
+			repositories[idx].WorkBranch = templateTargetBranch
+			repositories[idx].CreateNewWorkBranch = true
+		}
+	}
 	assignWorkBranches(repositories, generateDefault)
+	return nil
+}
+
+func (e *Engine) checkTemplateWorkBranchCollisions(ctx context.Context, userID int64, repositories []domain.RepositoryContext, targets []int, branch string) error {
+	errs := make([]error, len(targets))
+	var wg sync.WaitGroup
+	for pos, idx := range targets {
+		pos, rc := pos, repositories[idx]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := e.checkSOPWorkBranchCollision(ctx, userID, rc, branch); err != nil {
+				name := strings.TrimSpace(rc.Name)
+				if name == "" {
+					name = rc.RepositoryID
+				}
+				errs[pos] = fmt.Errorf("仓库 %q：%w", name, err)
+			}
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
