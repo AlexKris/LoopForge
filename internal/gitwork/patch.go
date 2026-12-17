@@ -23,6 +23,17 @@ func BaselinePath(workspace string) string {
 	return filepath.Join(workspace, ".git", baselineName)
 }
 
+const workBaselineName = "agentflow-work-baseline"
+
+// WorkBaselinePath is the frozen starting HEAD of the checked-out work branch
+// when this run first prepared the checkout. For a newly created branch this
+// matches the base branch; for a continued existing branch it records the
+// remote branch tip prior to this run's commits so gates can inspect this
+// run's incremental diff separately from the full diff against base.
+func WorkBaselinePath(workspace string) string {
+	return filepath.Join(workspace, ".git", workBaselineName)
+}
+
 // RecordBaseline freezes the checkout a run's patches are measured against.
 // Nodes may create real commits; artifact handoff is always calculated
 // against this frozen checkout rather than the moving HEAD. An existing
@@ -32,6 +43,20 @@ func RecordBaseline(workspace, baseBranch string) error {
 }
 
 func RecordBaselineContext(ctx context.Context, workspace, baseBranch string) error {
+	return recordFrozenRef(ctx, workspace, baselineName, "repository baseline", func(gitArgs []string) (string, error) {
+		return resolveBaselineSHA(ctx, workspace, baseBranch, gitArgs...)
+	})
+}
+
+// RecordWorkBranchBaseline freezes the checkout's initial HEAD on first
+// preparation. Subsequent retries, fetches, or commits leave the file intact.
+func RecordWorkBranchBaseline(ctx context.Context, workspace string) error {
+	return recordFrozenRef(ctx, workspace, workBaselineName, "work branch baseline", func(gitArgs []string) (string, error) {
+		return resolveCommitSHA(ctx, workspace, "HEAD", gitArgs...)
+	})
+}
+
+func recordFrozenRef(ctx context.Context, workspace, fileName, label string, resolve func(gitArgs []string) (string, error)) error {
 	root, checkout, err := openCheckoutWorkspace(ctx, workspace)
 	if err != nil {
 		return err
@@ -41,10 +66,10 @@ func RecordBaselineContext(ctx context.Context, workspace, baseBranch string) er
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(metadata.dir, baselineName)
+	path := filepath.Join(metadata.dir, fileName)
 	if info, err := root.Lstat(path); err == nil {
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("repository baseline is not a regular file")
+			return fmt.Errorf("%s is not a regular file", label)
 		}
 		return nil
 	} else if !os.IsNotExist(err) {
@@ -57,9 +82,9 @@ func RecordBaselineContext(ctx context.Context, workspace, baseBranch string) er
 			return err
 		}
 	}
-	sha, err := resolveBaselineSHA(ctx, workspace, baseBranch, gitArgs...)
+	sha, err := resolve(gitArgs)
 	if err != nil {
-		return fmt.Errorf("resolve repository baseline: %w", err)
+		return fmt.Errorf("resolve %s: %w", label, err)
 	}
 	file, err := root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if os.IsExist(err) {
@@ -68,12 +93,12 @@ func RecordBaselineContext(ctx context.Context, workspace, baseBranch string) er
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("record repository baseline: %w", err)
+		return fmt.Errorf("record %s: %w", label, err)
 	}
 	_, err = file.WriteString(sha)
 	closeErr := file.Close()
 	if err != nil {
-		return fmt.Errorf("record repository baseline: %w", err)
+		return fmt.Errorf("record %s: %w", label, err)
 	}
 	if closeErr != nil {
 		return closeErr

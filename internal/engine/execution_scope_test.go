@@ -112,3 +112,75 @@ func TestRepositoryExecutionScopeRequiresRepository(t *testing.T) {
 		t.Fatal("repository scope accepted a repository-less Run")
 	}
 }
+
+func TestWorkBranchModeManifestAndFrozenWorkBaseline(t *testing.T) {
+	t.Parallel()
+	repos := []domain.RepositoryContext{
+		{RepositoryID: "api", WorkspaceDir: "api", BaseBranch: "master", WorkBranch: "loop-autodev/26-202612171000-alice", CreateNewWorkBranch: true},
+		{RepositoryID: "web", WorkspaceDir: "web", BaseBranch: "main", WorkBranch: "feat/existing-work", RequireExistingWorkBranch: true},
+		{RepositoryID: "docs", WorkspaceDir: "docs", BaseBranch: "main", WorkBranch: "feature/default-work"},
+		{RepositoryID: "ref", WorkspaceDir: "ref", BaseBranch: "main", ReadOnly: true},
+	}
+	gotModes := workBranchModeManifest(repos)
+	wantModes := "api\tnew\nweb\texisting\ndocs\tdefault"
+	if gotModes != wantModes {
+		t.Fatalf("workBranchModeManifest = %q, want %q", gotModes, wantModes)
+	}
+	boundRun := bindExecutionTarget("true", executionTarget{Scope: domain.ExecutionScopeRun, Repositories: repos})
+	if !strings.Contains(boundRun, "AGENTFLOW_WORK_BRANCH_MODES=") || !strings.Contains(boundRun, "web\texisting") {
+		t.Fatalf("Run-scoped command missing AGENTFLOW_WORK_BRANCH_MODES: %s", boundRun)
+	}
+	boundRepo := bindExecutionTarget("true", executionTarget{Scope: domain.ExecutionScopeRepositories, Repository: &repos[1]})
+	if !strings.Contains(boundRepo, "AGENTFLOW_WORK_BRANCH_MODE='existing'") {
+		t.Fatalf("Repo-scoped command missing AGENTFLOW_WORK_BRANCH_MODE: %s", boundRepo)
+	}
+
+	// Verify continued existing branch freezes agentflow-work-baseline at initial origin/<work> SHA,
+	// distinct from agentflow-baseline (origin/<base>), and stays frozen across new commits + resume.
+	seed := t.TempDir()
+	testGit(t, seed, "init", "-b", "main")
+	testGit(t, seed, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "base")
+	baseSHA := testGit(t, seed, "rev-parse", "HEAD")
+
+	testGit(t, seed, "checkout", "-b", "feat/existing-work")
+	if err := os.WriteFile(filepath.Join(seed, "prior.txt"), []byte("prior work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, seed, "add", "prior.txt")
+	testGit(t, seed, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "prior branch commit")
+	priorWorkSHA := testGit(t, seed, "rev-parse", "HEAD")
+
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	testGit(t, seed, "clone", "--bare", ".", remote)
+
+	workspace := filepath.Join(t.TempDir(), "web")
+	rc := domain.RepositoryContext{
+		RepositoryID: "web", Name: "web", WorkspaceDir: "web",
+		CloneURL: remote, BaseBranch: "main", WorkBranch: "feat/existing-work", RequireExistingWorkBranch: true,
+	}
+	if err := prepareRepository(t.Context(), workspace, rc); err != nil {
+		t.Fatalf("prepareRepository continued branch: %v", err)
+	}
+	gotBase, err := os.ReadFile(filepath.Join(workspace, ".git", "agentflow-baseline"))
+	if err != nil || strings.TrimSpace(string(gotBase)) != baseSHA {
+		t.Fatalf("agentflow-baseline = %q (err=%v), want %q", strings.TrimSpace(string(gotBase)), err, baseSHA)
+	}
+	gotWorkBase, err := os.ReadFile(filepath.Join(workspace, ".git", "agentflow-work-baseline"))
+	if err != nil || strings.TrimSpace(string(gotWorkBase)) != priorWorkSHA {
+		t.Fatalf("agentflow-work-baseline = %q (err=%v), want %q", strings.TrimSpace(string(gotWorkBase)), err, priorWorkSHA)
+	}
+
+	// Add a new commit in this run and resume checkout; frozen work-baseline must NOT move.
+	if err := os.WriteFile(filepath.Join(workspace, "round2.txt"), []byte("round 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, workspace, "add", "round2.txt")
+	testGit(t, workspace, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "round 2 commit")
+	if err := resumeRepository(t.Context(), workspace, rc); err != nil {
+		t.Fatalf("resumeRepository continued branch: %v", err)
+	}
+	gotWorkBaseAfter, err := os.ReadFile(filepath.Join(workspace, ".git", "agentflow-work-baseline"))
+	if err != nil || strings.TrimSpace(string(gotWorkBaseAfter)) != priorWorkSHA {
+		t.Fatalf("agentflow-work-baseline moved after commit+resume: got=%q want=%q", strings.TrimSpace(string(gotWorkBaseAfter)), priorWorkSHA)
+	}
+}

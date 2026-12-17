@@ -1356,6 +1356,9 @@ func checkoutInvocationRepositories(ctx context.Context, workspace string, inv *
 		if err := gitwork.RecordBaselineContext(ctx, target, repo.Ref); err != nil {
 			return err
 		}
+		if err := gitwork.RecordWorkBranchBaseline(ctx, target); err != nil {
+			return err
+		}
 		if err := configureRepositoryGitIdentity(ctx, target, inv.GitUserName, inv.GitUserEmail); err != nil {
 			return err
 		}

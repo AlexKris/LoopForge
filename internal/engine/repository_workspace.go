@@ -115,7 +115,10 @@ func prepareSharedRepository(ctx context.Context, dir string, repository domain.
 	if err := gitwork.ContinueSOPCheckout(ctx, dir, repository.WorkBranch); err != nil {
 		return err
 	}
-	return gitwork.RecordBaselineContext(ctx, dir, repositoryBaseBranch(repository))
+	if err := gitwork.RecordBaselineContext(ctx, dir, repositoryBaseBranch(repository)); err != nil {
+		return err
+	}
+	return gitwork.RecordWorkBranchBaseline(ctx, dir)
 }
 
 func repositoryBaseBranch(repository domain.RepositoryContext) string {
@@ -325,7 +328,10 @@ func prepareRepository(ctx context.Context, workspace string, repository domain.
 			return err
 		}
 	}
-	return gitwork.RecordBaselineContext(ctx, workspace, baseBranch)
+	if err := gitwork.RecordBaselineContext(ctx, workspace, baseBranch); err != nil {
+		return err
+	}
+	return gitwork.RecordWorkBranchBaseline(ctx, workspace)
 }
 
 // prepareLocalSnapshotRepository copies a non-Git local source directory into
@@ -501,7 +507,10 @@ func resumeRepository(ctx context.Context, workspace string, repository domain.R
 			return err
 		}
 	}
-	return gitwork.RecordBaselineContext(ctx, workspace, baseBranch)
+	if err := gitwork.RecordBaselineContext(ctx, workspace, baseBranch); err != nil {
+		return err
+	}
+	return gitwork.RecordWorkBranchBaseline(ctx, workspace)
 }
 
 // A continued branch is user-selected work. Never apply the legacy namesake

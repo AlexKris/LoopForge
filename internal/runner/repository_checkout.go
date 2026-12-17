@@ -88,7 +88,7 @@ func removeIncompleteClone(ctx context.Context, workspace string) error {
 			return fmt.Errorf("repository checkout is incomplete but contains files; preserving workspace %s", workspace)
 		}
 	}
-	for _, name := range []string{"index", "agentflow-baseline"} {
+	for _, name := range []string{"index", "agentflow-baseline", "agentflow-work-baseline"} {
 		if _, err := os.Lstat(filepath.Join(workspace, ".git", name)); !os.IsNotExist(err) {
 			return fmt.Errorf("repository checkout is incomplete but has %s; preserving workspace %s", name, workspace)
 		}

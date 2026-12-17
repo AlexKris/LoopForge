@@ -116,6 +116,9 @@ func TestPreparationRefreshesCleanCheckoutAndBaseline(t *testing.T) {
 	if raw, err := os.ReadFile(gitwork.BaselinePath(workspace)); err != nil || strings.TrimSpace(string(raw)) != want {
 		t.Fatalf("baseline = %q, %v", raw, err)
 	}
+	if raw, err := os.ReadFile(gitwork.WorkBaselinePath(workspace)); err != nil || strings.TrimSpace(string(raw)) != want {
+		t.Fatalf("work baseline = %q, %v", raw, err)
+	}
 	after, _ := os.Stat(workspace)
 	if !os.SameFile(before, after) {
 		t.Fatal("refresh replaced the Docker bind-mount directory inode")
@@ -284,5 +287,55 @@ func TestCloneFailureNeverEchoesCloneURLCredentials(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "s3cret-token") || !strings.Contains(err.Error(), "127.0.0.1:1/acme/app.git") {
 		t.Fatalf("clone error leaks or hides the remote: %v", err)
+	}
+}
+
+func TestCheckoutInvocationRecordsDistinctWorkBranchBaseline(t *testing.T) {
+	remote := bareRemoteWithBaseline(t)
+	seed := t.TempDir()
+	runGitT(t, seed, "clone", remote, ".")
+	runGitT(t, seed, "config", "user.name", "Test")
+	runGitT(t, seed, "config", "user.email", "test@example.com")
+	baseSHA := runGitT(t, seed, "rev-parse", "HEAD")
+	runGitT(t, seed, "checkout", "-b", "feature/existing")
+	if err := os.WriteFile(filepath.Join(seed, "prior.txt"), []byte("prior\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitT(t, seed, "add", "prior.txt")
+	runGitT(t, seed, "commit", "-m", "prior branch work")
+	existingSHA := runGitT(t, seed, "rev-parse", "HEAD")
+	runGitT(t, seed, "push", "-u", "origin", "feature/existing")
+
+	workspace := t.TempDir()
+	inv := &domain.RunnerInvocation{
+		Repositories: []domain.RunnerRepository{{
+			CloneURL:                  remote,
+			Ref:                       "master",
+			WorkBranch:                "feature/existing",
+			RequireExistingWorkBranch: true,
+		}},
+	}
+	if err := checkoutInvocationRepositories(context.Background(), workspace, inv); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(gitwork.BaselinePath(workspace)); err != nil || strings.TrimSpace(string(raw)) != baseSHA {
+		t.Fatalf("baseline = %q (%v), want %q", strings.TrimSpace(string(raw)), err, baseSHA)
+	}
+	if raw, err := os.ReadFile(gitwork.WorkBaselinePath(workspace)); err != nil || strings.TrimSpace(string(raw)) != existingSHA {
+		t.Fatalf("work baseline = %q (%v), want %q", strings.TrimSpace(string(raw)), err, existingSHA)
+	}
+	// Committing locally and re-running checkout must preserve the frozen work baseline.
+	runGitT(t, workspace, "config", "user.name", "Test")
+	runGitT(t, workspace, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(workspace, "round2.txt"), []byte("round2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitT(t, workspace, "add", "round2.txt")
+	runGitT(t, workspace, "commit", "-m", "round 2")
+	if err := checkoutInvocationRepositories(context.Background(), workspace, inv); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(gitwork.WorkBaselinePath(workspace)); err != nil || strings.TrimSpace(string(raw)) != existingSHA {
+		t.Fatalf("work baseline after commit+recheckout = %q (%v), want frozen %q", strings.TrimSpace(string(raw)), err, existingSHA)
 	}
 }

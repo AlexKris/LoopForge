@@ -95,12 +95,14 @@ func bindExecutionTarget(command string, target executionTarget) string {
 		b.WriteString("\nexport AGENTFLOW_REPOSITORY_NAME=" + shellSingleQuote(target.Repository.Name))
 		b.WriteString("\nexport AGENTFLOW_REPOSITORY_DIR=" + shellSingleQuote(target.directory()))
 		b.WriteString("\nexport AGENTFLOW_WORK_BRANCH=" + shellSingleQuote(writableWorkBranch(*target.Repository)))
+		b.WriteString("\nexport AGENTFLOW_WORK_BRANCH_MODE=" + shellSingleQuote(workBranchMode(*target.Repository)))
 		b.WriteString("\nexport AGENTFLOW_BASE_BRANCH=" + shellSingleQuote(repositoryBaseBranch(*target.Repository)))
 		if dir := target.directory(); dir != "" {
 			b.WriteString("\ncd -- " + shellSingleQuote(dir))
 		}
 	} else {
 		b.WriteString("\nexport AGENTFLOW_WORK_BRANCHES=" + shellSingleQuote(workBranchManifest(target.Repositories)))
+		b.WriteString("\nexport AGENTFLOW_WORK_BRANCH_MODES=" + shellSingleQuote(workBranchModeManifest(target.Repositories)))
 	}
 	b.WriteString("\n" + command)
 	return b.String()
@@ -111,6 +113,19 @@ func writableWorkBranch(repository domain.RepositoryContext) string {
 		return ""
 	}
 	return strings.TrimSpace(repository.WorkBranch)
+}
+
+func workBranchMode(repository domain.RepositoryContext) string {
+	if writableWorkBranch(repository) == "" {
+		return ""
+	}
+	if repository.RequireExistingWorkBranch {
+		return "existing"
+	}
+	if repository.CreateNewWorkBranch {
+		return "new"
+	}
+	return "default"
 }
 
 // workBranchManifest lists one "dir<TAB>work branch<TAB>target branch" line
@@ -128,6 +143,25 @@ func workBranchManifest(repositories []domain.RepositoryContext) string {
 			dir = "."
 		}
 		lines = append(lines, dir+"\t"+work+"\t"+repositoryBaseBranch(repository))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// workBranchModeManifest lists one "dir<TAB>mode" line per writable repository
+// so script nodes can distinguish newly created branches ("new") from continued
+// existing branches ("existing") without altering AGENTFLOW_WORK_BRANCHES.
+func workBranchModeManifest(repositories []domain.RepositoryContext) string {
+	var lines []string
+	for _, repository := range repositories {
+		mode := workBranchMode(repository)
+		if mode == "" {
+			continue
+		}
+		dir := strings.TrimSpace(repository.WorkspaceDir)
+		if dir == "" {
+			dir = "."
+		}
+		lines = append(lines, dir+"\t"+mode)
 	}
 	return strings.Join(lines, "\n")
 }
