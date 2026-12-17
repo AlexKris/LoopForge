@@ -3,14 +3,16 @@ name: Custom platform image
 on:
   push:
     branches: [custom/stable]
+    tags:
+      - 'v*-custom.*'
 
 permissions:
   contents: read
   packages: write
 
 concurrency:
-  group: custom-platform-image
-  cancel-in-progress: true
+  group: custom-platform-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   publish:
@@ -24,6 +26,30 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 scripts/check-public.py
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_date="$(date -u +%Y-%m-%d)"
+          base_version="0.4.5"
+          release_version=""
+          release_tag=""
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-custom\.[0-9]+$ ]]; then
+              echo "invalid custom release tag: ${GITHUB_REF_NAME} (expected vX.Y.Z-custom.N)" >&2
+              exit 1
+            fi
+            base_version="${BASH_REMATCH[1]}"
+            release_version="${GITHUB_REF_NAME}"
+            release_tag="${GITHUB_REF_NAME}"
+          fi
+          {
+            echo "build_date=${build_date}"
+            echo "base_version=${base_version}"
+            echo "release_version=${release_version}"
+            echo "release_tag=${release_tag}"
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build the platform and bundled runners
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -34,26 +60,40 @@ jobs:
           tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
           build-args: |
             LOOPFORGE_COMMIT=${{ github.sha }}
-            LOOPFORGE_BROWSER_RELEASE_IMAGE=ghcr.io/tencent/loopforge:browser-0.4.5
+            LOOPFORGE_RELEASE_VERSION=${{ steps.meta.outputs.release_version }}
+            LOOPFORGE_BUILD_DATE=${{ steps.meta.outputs.build_date }}
+            LOOPFORGE_BROWSER_RELEASE_IMAGE=ghcr.io/tencent/loopforge:browser-${{ steps.meta.outputs.base_version }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.release_version || github.sha }}
           cache-from: type=gha,scope=custom-platform
           cache-to: type=gha,scope=custom-platform,mode=max
       - name: Verify the runtime and embedded commit
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.release_version }}
         run: |
           image="$IMAGE:sha-$GITHUB_SHA"
           bash scripts/test-runtime-image.sh "$image"
           test "$(docker run --rm --network none --entrypoint cat "$image" /app/loopforge-commit)" = "$GITHUB_SHA"
+          if [ -n "$RELEASE_VERSION" ]; then
+            test "$(docker run --rm --network none --entrypoint sh "$image" -c 'printf %s "$LOOPFORGE_RELEASE_VERSION"')" = "$RELEASE_VERSION"
+          fi
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish the verified image
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
         run: |
           image="$IMAGE:sha-$GITHUB_SHA"
           docker push "$image"
+          if [ -n "$RELEASE_TAG" ]; then
+            docker tag "$image" "$IMAGE:$RELEASE_TAG"
+            docker push "$IMAGE:$RELEASE_TAG"
+          fi
           docker tag "$image" "$IMAGE:custom-stable"
           docker push "$IMAGE:custom-stable"
           docker image inspect --format '{{index .RepoDigests 0}}' "$image" >> "$GITHUB_STEP_SUMMARY"
