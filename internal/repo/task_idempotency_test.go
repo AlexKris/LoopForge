@@ -59,6 +59,40 @@ func TestCreateTaskConcurrentPrimaryReservationHasOneWinner(t *testing.T) {
 	}
 }
 
+func TestReserveIssueDispatchBlocksConcurrentInFlightRerun(t *testing.T) {
+	st, err := OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.Close)
+	if err := st.PutIssue(domain.Issue{ID: "issue-rerun", ProjectID: "platform", Title: "rerun target"}); err != nil {
+		t.Fatal(err)
+	}
+	first := domain.Task{ID: "task-rerun-1", IssueID: "issue-rerun", WorkflowID: "wf-1", Status: "queued", DispatchMode: "rerun"}
+	stored, created, err := st.ReserveIssueDispatch(first)
+	if err != nil || !created || stored.ID != first.ID {
+		t.Fatalf("first rerun reservation: created=%t task=%+v err=%v", created, stored, err)
+	}
+	second := domain.Task{ID: "task-rerun-2", IssueID: "issue-rerun", WorkflowID: "wf-1", Status: "queued", DispatchMode: "rerun"}
+	dup, created, err := st.ReserveIssueDispatch(second)
+	if err != nil || created || dup.ID != first.ID {
+		t.Fatalf("concurrent in-flight rerun should be rejected: created=%t task=%+v err=%v", created, dup, err)
+	}
+	// A different workflow lane on the same issue is independent.
+	otherWF := domain.Task{ID: "task-rerun-other-wf", IssueID: "issue-rerun", WorkflowID: "wf-2", Status: "queued", DispatchMode: "rerun"}
+	if _, created, err := st.ReserveIssueDispatch(otherWF); err != nil || !created {
+		t.Fatalf("different workflow rerun should succeed: created=%t err=%v", created, err)
+	}
+	// Once the first reservation is released, a new rerun succeeds.
+	if err := st.ReleaseTaskReservation(first.ID); err != nil {
+		t.Fatal(err)
+	}
+	third := domain.Task{ID: "task-rerun-3", IssueID: "issue-rerun", WorkflowID: "wf-1", Status: "queued", DispatchMode: "rerun"}
+	if _, created, err := st.ReserveIssueDispatch(third); err != nil || !created {
+		t.Fatalf("rerun after release should succeed: created=%t err=%v", created, err)
+	}
+}
+
 func TestTerminalIssueIsPersistentlyIgnoredByAutomation(t *testing.T) {
 	st, err := OpenTest()
 	if err != nil {

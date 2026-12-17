@@ -93,3 +93,64 @@ func TestDeleteRemoteWorkBranchAndCleanupLocalSOPBranch(t *testing.T) {
 		t.Fatal("expected second DeleteRemoteWorkBranch to be a no-op")
 	}
 }
+
+func TestDeleteRemoteWorkBranchAtVerifiesExpectedSHA(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	remote := filepath.Join(tmp, "remote.git")
+	work := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(remote, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTestCmd(t, remote, "init", "--bare", "-b", "main")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTestCmd(t, work, "init", "-b", "main")
+	runGitTestCmd(t, work, "remote", "add", "origin", remote)
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTestCmd(t, work, "add", "README.md")
+	runGitTestCmd(t, work, "commit", "-m", "init")
+	runGitTestCmd(t, work, "push", "-u", "origin", "main")
+
+	const branch = "loop/test-safe-delete"
+	runGitTestCmd(t, work, "checkout", "-b", branch)
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTestCmd(t, work, "add", "a.txt")
+	runGitTestCmd(t, work, "commit", "-m", "first")
+	sha1 := runGitTestCmd(t, work, "rev-parse", "HEAD")
+	runGitTestCmd(t, work, "push", "-u", "origin", branch)
+
+	if deleted, err := DeleteRemoteWorkBranchAt(ctx, remote, branch, ""); err == nil || deleted {
+		t.Fatalf("empty expected SHA must fail, got deleted=%v err=%v", deleted, err)
+	}
+
+	if err := os.WriteFile(filepath.Join(work, "b.txt"), []byte("two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTestCmd(t, work, "add", "b.txt")
+	runGitTestCmd(t, work, "commit", "-m", "second")
+	sha2 := runGitTestCmd(t, work, "rev-parse", "HEAD")
+	runGitTestCmd(t, work, "push", "origin", branch)
+
+	// Stale expected SHA must refuse deletion and keep remote intact.
+	if deleted, err := DeleteRemoteWorkBranchAt(ctx, remote, branch, sha1); err == nil || deleted {
+		t.Fatalf("stale expected SHA must refuse deletion, got deleted=%v err=%v", deleted, err)
+	}
+	if got := runGitTestCmd(t, remote, "rev-parse", "refs/heads/"+branch); got != sha2 {
+		t.Fatalf("remote branch changed after refused delete: got=%s want=%s", got, sha2)
+	}
+
+	// Matching expected SHA deletes the branch cleanly.
+	deleted, err := DeleteRemoteWorkBranchAt(ctx, remote, branch, sha2)
+	if err != nil || !deleted {
+		t.Fatalf("matching expected SHA delete failed: deleted=%v err=%v", deleted, err)
+	}
+	if out := runGitTestCmd(t, remote, "for-each-ref", "refs/heads/"+branch); out != "" {
+		t.Fatalf("expected remote branch deleted, got %q", out)
+	}
+}

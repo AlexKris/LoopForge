@@ -254,6 +254,10 @@ func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
 			log.Printf("reset workspace cleanup %s: %v", run.ID, resetErr)
 		}
 	}
+	var ownedRemoteHeads map[string]string
+	if run.Status == "cancelled" && runnerID == "" && len(domain.ResolveRunDeliveryMRs(run, nil)) == 0 {
+		ownedRemoteHeads = e.cancelledRunOwnedRemoteHeads(run)
+	}
 	if runnerID == "" && !sharesWorkspace(run) && e.foreignWorkspaceBind(run) {
 		if !checkpointClaimed {
 			reset(fmt.Errorf("workspace belongs to %s:%s", run.WorkspaceHost, run.WorkspaceRoot))
@@ -284,7 +288,7 @@ func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
 		}
 	}
 	if run.Status == "cancelled" {
-		e.cleanupCancelledRunBranches(run)
+		e.cleanupCancelledRunBranches(run, ownedRemoteHeads)
 	}
 	message := ""
 	if idleSOPStatus(run) {
@@ -294,7 +298,57 @@ func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
 	log.Printf("cleaned workspace %s", run.ID)
 }
 
-func (e *Engine) cleanupCancelledRunBranches(run domain.Run) {
+func cancelledBranchKey(rc domain.RepositoryContext) string {
+	return strings.TrimSpace(rc.RepositoryID) + "\x00" + strings.TrimSpace(rc.WorkBranch)
+}
+
+// cancelledRunOwnedRemoteHeads inspects the run's live local checkout before
+// workspace reclamation and records the exact commit SHA pushed by this run
+// for each CreateNewWorkBranch repository. A CreateNewWorkBranch checkout never
+// fetches origin/<workBranch> from remote during preparation, so a matching
+// local refs/heads/<branch> and refs/remotes/origin/<branch> proves this run
+// created and pushed that commit.
+func (e *Engine) cancelledRunOwnedRemoteHeads(run domain.Run) map[string]string {
+	if !sharesWorkspace(run) && e.foreignWorkspaceBind(run) {
+		return nil
+	}
+	root := ""
+	if e.sandboxes != nil {
+		root = e.sandboxes.RunWorkspace(workspaceRunID(run))
+	}
+	if root == "" {
+		_, root = e.workspaceBind(run)
+	}
+	if root == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ctx = gitwork.WithWorkspaceCheckoutRoot(ctx, root)
+	owned := map[string]string{}
+	for _, rc := range run.RepositoryContexts() {
+		branch := strings.TrimSpace(rc.WorkBranch)
+		if branch == "" || !rc.CreateNewWorkBranch || rc.ReadOnly || rc.RequireExistingWorkBranch || branch == strings.TrimSpace(rc.BaseBranch) {
+			continue
+		}
+		dir := repositoryWorkspacePath(root, rc)
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+			continue
+		}
+		localSHA, ok := gitwork.RevParse(ctx, dir, "refs/heads/"+branch)
+		if !ok || localSHA == "" {
+			continue
+		}
+		trackedSHA, ok := gitwork.RevParse(ctx, dir, "refs/remotes/origin/"+branch)
+		if !ok || trackedSHA != localSHA {
+			continue
+		}
+		owned[cancelledBranchKey(rc)] = localSHA
+	}
+	return owned
+}
+
+func (e *Engine) cleanupCancelledRunBranches(run domain.Run, ownedRemoteHeads map[string]string) {
 	if len(domain.ResolveRunDeliveryMRs(run, nil)) > 0 {
 		return
 	}
@@ -331,12 +385,16 @@ func (e *Engine) cleanupCancelledRunBranches(run domain.Run) {
 				}
 			}
 		}
+		expectedSHA := ownedRemoteHeads[cancelledBranchKey(rc)]
+		if expectedSHA == "" {
+			continue
+		}
 		remote := repositoryCheckoutRemote(rc)
 		if remote == "" {
 			continue
 		}
 		gitCtx := e.gitContextForRepository(ctx, run.ExecutionContext.ResponsibleUserID, rc, remote)
-		if deleted, err := gitwork.DeleteRemoteWorkBranch(gitCtx, remote, branch); err != nil {
+		if deleted, err := gitwork.DeleteRemoteWorkBranchAt(gitCtx, remote, branch, expectedSHA); err != nil {
 			log.Printf("cleanup cancelled remote branch %s on %s: %v", branch, rc.Name, err)
 		} else if deleted {
 			log.Printf("cleaned cancelled remote branch %s on %s", branch, rc.Name)

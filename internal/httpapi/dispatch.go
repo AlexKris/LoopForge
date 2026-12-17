@@ -305,9 +305,13 @@ func dispatchIssue(d *deps, req dispatchRequest) (domain.Task, error) {
 		if scheduled {
 			return domain.Task{}, HTTPError{http.StatusConflict, "该需求的这条 LOOP 已经跑过"}
 		}
+		if req.Rerun {
+			return domain.Task{}, HTTPError{http.StatusConflict, "该需求的这条 LOOP 正在重新触发，请稍候"}
+		}
 		return domain.Task{}, HTTPError{http.StatusConflict, "该需求的这条 LOOP 正在创建或已经完成首次执行，请选择重新运行"}
 	}
-	if req.WorkspaceRunID == "" {
+	deferIssueUpdate := req.WorkspaceRunID != "" || req.Rerun
+	if !deferIssueUpdate {
 		if _, err := d.repo.PatchIssue(issue.ID, func(current *domain.Issue) error {
 			current.LatestTaskID = stored.ID
 			current.Status = "in_progress"
@@ -332,7 +336,7 @@ func dispatchIssue(d *deps, req dispatchRequest) (domain.Task, error) {
 	}
 	run, err := d.engine.StartWithRepositoriesContext(workflowID, input, repositories, exec)
 	if err != nil {
-		if req.WorkspaceRunID != "" {
+		if deferIssueUpdate {
 			if releaseErr := d.repo.ReleaseTaskReservation(task.ID); releaseErr != nil {
 				return domain.Task{}, errors.Join(err, releaseErr)
 			}
@@ -362,7 +366,7 @@ func dispatchIssue(d *deps, req dispatchRequest) (domain.Task, error) {
 	// A failed start returns above and does not reach this write.
 	alreadyStarted := strings.TrimSpace(issue.WorkflowID) != "" && issue.WorkflowID != workflowID && d.repo.IssueHasTaskForWorkflow(issue.ID, issue.WorkflowID)
 	if _, err := d.repo.PatchIssue(issue.ID, func(current *domain.Issue) error {
-		if req.WorkspaceRunID != "" {
+		if deferIssueUpdate {
 			current.LatestTaskID = stored.ID
 			current.Status = "in_progress"
 		}

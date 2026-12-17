@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -48,6 +49,26 @@ func (r *TasksRepo) UpdateTaskStatus(v domain.Task, status string) error {
 	v.Status, v.UpdatedAt = status, time.Now().UTC()
 	return r.DB.Model(&taskRow{}).Where("id = ? AND issue_id = ? AND COALESCE(run_id, '') = ?", v.ID, v.IssueID, v.RunID).
 		Updates(map[string]any{"status": v.Status, "payload": mustJSON(v), "updated_at": timePtr(v.UpdatedAt)}).Error
+}
+
+// inFlightWorkflowTask reports whether an unstarted dispatch reservation
+// already exists for the same issue and workflow inside the current transaction.
+func (r *TasksRepo) inFlightWorkflowTask(tx *gorm.DB, issueID, workflowID string) (domain.Task, bool, error) {
+	var rows []taskRow
+	if err := tx.Where("issue_id = ? AND status = ? AND COALESCE(run_id, '') = ''", issueID, "queued").Find(&rows).Error; err != nil {
+		return domain.Task{}, false, err
+	}
+	workflowID = strings.TrimSpace(workflowID)
+	for _, row := range rows {
+		var existing domain.Task
+		if err := json.Unmarshal(row.Payload, &existing); err != nil {
+			continue
+		}
+		if workflowID == "" || strings.TrimSpace(existing.WorkflowID) == "" || strings.TrimSpace(existing.WorkflowID) == workflowID {
+			return existing, true, nil
+		}
+	}
+	return domain.Task{}, false, nil
 }
 
 // createTask uses the task's primary key as the cross-instance idempotency key.

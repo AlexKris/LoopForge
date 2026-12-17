@@ -40,6 +40,33 @@ func RequireNewWorkBranchOnRemote(ctx context.Context, remote, branch string) er
 // exists on remote. Returns (true, nil) when the branch was deleted and
 // (false, nil) when the branch did not exist on the remote.
 func DeleteRemoteWorkBranch(ctx context.Context, remote, branch string) (bool, error) {
+	return deleteRemoteWorkBranch(ctx, remote, branch, "")
+}
+
+// DeleteRemoteWorkBranchAt removes a remote work branch only when it still
+// points at expectedSHA. A missing expectedSHA or a moved remote head is
+// refused so cancelling one run cannot delete another run's or human's branch.
+func DeleteRemoteWorkBranchAt(ctx context.Context, remote, branch, expectedSHA string) (bool, error) {
+	expectedSHA = strings.TrimSpace(expectedSHA)
+	if !isHexCommitSHA(expectedSHA) {
+		return false, fmt.Errorf("删除远端工作分支需要有效的预期提交 SHA")
+	}
+	return deleteRemoteWorkBranch(ctx, remote, branch, expectedSHA)
+}
+
+func isHexCommitSHA(sha string) bool {
+	if len(sha) != 40 && len(sha) != 64 {
+		return false
+	}
+	for _, r := range sha {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func deleteRemoteWorkBranch(ctx context.Context, remote, branch, expectedSHA string) (bool, error) {
 	branch = strings.TrimSpace(branch)
 	if branch == "" {
 		return false, nil
@@ -57,22 +84,30 @@ func DeleteRemoteWorkBranch(ctx context.Context, remote, branch string) (bool, e
 		return false, err
 	}
 	ref := "refs/heads/" + branch
-	exists := false
+	remoteSHA := ""
 	for _, line := range strings.Split(out, "\n") {
-		_, name, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		sha, name, ok := strings.Cut(strings.TrimSpace(line), "\t")
 		if ok && name == ref {
-			exists = true
+			remoteSHA = strings.TrimSpace(sha)
 			break
 		}
 	}
-	if !exists {
+	if remoteSHA == "" {
 		return false, nil
+	}
+	if expectedSHA != "" && !strings.EqualFold(remoteSHA, expectedSHA) {
+		return false, fmt.Errorf("远端分支 %s 当前指向 %s（预期 %s），拒绝删除", branch, remoteSHA, expectedSHA)
 	}
 	// git push requires a git repository context even for ref deletion (:ref).
 	if _, err := C(ctx, workspace, "init", "--bare"); err != nil {
 		return false, err
 	}
-	if _, err := Watch(ctx, workspace, procwatch.Options{Label: "清理远端幽灵分支"}, "push", "--", remote, ":"+ref); err != nil {
+	pushArgs := []string{"push"}
+	if expectedSHA != "" {
+		pushArgs = append(pushArgs, "--force-with-lease="+ref+":"+expectedSHA)
+	}
+	pushArgs = append(pushArgs, "--", remote, ":"+ref)
+	if _, err := Watch(ctx, workspace, procwatch.Options{Label: "清理远端幽灵分支"}, pushArgs...); err != nil {
 		return false, err
 	}
 	return true, nil

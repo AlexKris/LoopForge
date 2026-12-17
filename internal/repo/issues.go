@@ -165,7 +165,9 @@ func (r *IssuesRepo) PutIssue(v domain.Issue) error {
 }
 
 // ReserveIssueDispatch holds the issue row lock through task reservation so
-// dispatch and the final delete cannot both succeed.
+// dispatch and the final delete cannot both succeed. For reruns of the same
+// workflow, it also rejects a second in-flight reservation so double-clicks
+// cannot race before the first run starts.
 func (r *IssuesRepo) ReserveIssueDispatch(task domain.Task) (domain.Task, bool, error) {
 	var stored domain.Task
 	var created bool
@@ -177,6 +179,14 @@ func (r *IssuesRepo) ReserveIssueDispatch(task domain.Task) (domain.Task, bool, 
 		}
 		if err != nil {
 			return err
+		}
+		if task.DispatchMode == "rerun" {
+			if existing, conflict, err := r.tasks.inFlightWorkflowTask(tx, task.IssueID, task.WorkflowID); err != nil {
+				return err
+			} else if conflict {
+				stored, created = existing, false
+				return nil
+			}
 		}
 		stored, created, err = r.tasks.createTask(tx, task)
 		return err
