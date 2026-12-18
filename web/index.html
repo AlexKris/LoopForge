@@ -538,6 +538,13 @@
               </label>
               <div id="workflowBrowserVerificationHint" class="flow-field-hint">开启后为 LOOP 中的 Agent 准备 Chromium 和 Playwright MCP。</div>
             </div>
+            <div class="flow-field-wrap">
+              <label for="workflowReadOnlyRepositories" class="flow-field-label">
+                只读仓库模式
+                <input id="workflowReadOnlyRepositories" type="checkbox" role="switch" aria-describedby="workflowReadOnlyRepositoriesHint" disabled>
+              </label>
+              <div id="workflowReadOnlyRepositoriesHint" class="flow-field-hint">开启后仅只读检出目标基线分支，不创建工作分支，也不推送或创建 PR/MR；适用于需求分析、方案设计、代码审查等只读流程。</div>
+            </div>
             <div id="workflowProjectCredentials" class="flow-field-wrap" hidden>
               <div class="flow-field-label">项目凭据</div>
               <div class="project-credential-choices" data-workflow-credential-list role="group" aria-label="项目凭据"></div>

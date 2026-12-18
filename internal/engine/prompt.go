@@ -59,13 +59,35 @@ func applyPromptPlaceholders(st *repo.Store, wf domain.WorkflowDefinition, node 
 			if dir == "" {
 				dir = "."
 			}
+			if repository.ReadOnly {
+				prompt += fmt.Sprintf(lang.Text("\n- %s 在 `%s`，只读基线 `%s`（不创建工作分支，不提交或推送）。", "\n- %s is in `%s`, read-only baseline `%s` (no work branch, do not commit or push)."), repository.Name, dir, repositoryBaseBranch(repository))
+				continue
+			}
 			prompt += fmt.Sprintf(lang.Text("\n- %s 在 `%s`，工作分支 `%s`，PR/MR 目标分支 `%s`。", "\n- %s is in `%s`, using work branch `%s` and PR/MR target `%s`."), repository.Name, dir, repository.WorkBranch, repositoryBaseBranch(repository))
 		}
-	} else if len(repositories) > 1 || run.Repository.CreateNewWorkBranch {
-		prompt += lang.Text("\n\n## 仓库工作分支\n\n使用各仓库已分配的工作分支作为 PR/MR 的源分支。", "\n\n## Repository work branches\n\nUse the assigned work branch of each repository as the PR/MR source.")
+	} else {
+		var writable, readOnly []domain.RepositoryContext
 		for _, repository := range repositories {
-			if !repository.ReadOnly && repository.WorkBranch != "" {
+			if repository.ReadOnly {
+				readOnly = append(readOnly, repository)
+			} else if repository.WorkBranch != "" {
+				writable = append(writable, repository)
+			}
+		}
+		if len(writable) > 0 && (len(repositories) > 1 || run.Repository.CreateNewWorkBranch) {
+			prompt += lang.Text("\n\n## 仓库工作分支\n\n使用各仓库已分配的工作分支作为 PR/MR 的源分支。", "\n\n## Repository work branches\n\nUse the assigned work branch of each repository as the PR/MR source.")
+			for _, repository := range writable {
 				prompt += fmt.Sprintf(lang.Text("\n- %s 在 %q，工作分支 %q，PR/MR 目标分支 %q。", "\n- %s is in %q, using work branch %q and PR/MR target %q."), repository.Name, repository.WorkspaceDir, repository.WorkBranch, repositoryBaseBranch(repository))
+			}
+		}
+		if len(readOnly) > 0 {
+			prompt += lang.Text("\n\n## 只读代码仓库\n\n以下仓库以只读模式检出，不创建工作分支，禁止提交、推送或创建 PR/MR。", "\n\n## Read-only repositories\n\nThe repositories below are checked out in read-only mode without a work branch. Do not commit, push, or open a PR/MR.")
+			for _, repository := range readOnly {
+				dir := repository.WorkspaceDir
+				if dir == "" {
+					dir = "."
+				}
+				prompt += fmt.Sprintf(lang.Text("\n- %s 在 %q，只读基线 %q。", "\n- %s is in %q, read-only baseline %q."), repository.Name, dir, repositoryBaseBranch(repository))
 			}
 		}
 	}
@@ -164,6 +186,9 @@ func promptRepositoryLine(run domain.Run) string {
 	if run.Repository.Provider == domain.RepositoryProviderHTTP {
 		identity = "Git HTTP"
 	}
+	if run.Repository.ReadOnly {
+		return fmt.Sprintf(lang.Text("%s (%s), 只读基线 %s（不创建工作分支）", "%s (%s), read-only base %s (no work branch)"), run.Repository.Name, identity, repositoryBaseBranch(run.Repository))
+	}
 	return fmt.Sprintf(lang.Text("%s (%s), 最新远端基线 %s, 本次工作分支 %s", "%s (%s), current remote base %s, work branch %s"), run.Repository.Name, identity, run.Repository.BaseBranch, run.Repository.WorkBranch)
 }
 
@@ -186,7 +211,7 @@ func sshDeliveryHint(run domain.Run) string {
 	lang := locale.Language(run.ExecutionContext.Language)
 	var sshRepos []string
 	for _, repository := range run.RepositoryContexts() {
-		if domain.GitOnlyRepositoryProvider(repository.Provider) {
+		if !repository.ReadOnly && domain.GitOnlyRepositoryProvider(repository.Provider) {
 			sshRepos = append(sshRepos, repository.Name)
 		}
 	}
@@ -201,13 +226,25 @@ func sshDeliveryHint(run domain.Run) string {
 
 func existingMRBlurb(st *repo.Store, run domain.Run) string {
 	hint := sshDeliveryHint(run)
+	repositories := run.RepositoryContexts()
+	hasWritableHosted := false
+	for _, repository := range repositories {
+		if !repository.ReadOnly && !domain.GitOnlyRepositoryProvider(repository.Provider) {
+			hasWritableHosted = true
+			break
+		}
+	}
 	if hint == "" {
+		if !hasWritableHosted && len(repositories) > 0 {
+			return locale.Language(run.ExecutionContext.Language).Text(
+				"本轮仓库均为只读模式，不创建工作分支，不推送也不创建 PR/MR。",
+				"All bound repositories are read-only in this run. No work branch is created; do not push or open a PR/MR.",
+			)
+		}
 		return hostedMRBlurb(st, run)
 	}
-	for _, repository := range run.RepositoryContexts() {
-		if !domain.GitOnlyRepositoryProvider(repository.Provider) {
-			return hint + locale.Language(run.ExecutionContext.Language).Text("\n其它仓库：", "\nOther repositories: ") + hostedMRBlurb(st, run)
-		}
+	if hasWritableHosted {
+		return hint + locale.Language(run.ExecutionContext.Language).Text("\n其它仓库：", "\nOther repositories: ") + hostedMRBlurb(st, run)
 	}
 	return hint
 }

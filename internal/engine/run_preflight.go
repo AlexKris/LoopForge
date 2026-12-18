@@ -141,6 +141,7 @@ func (e *Engine) PreflightSOPDefinition(ctx context.Context, wf domain.WorkflowD
 		out.Edges = append(out.Edges, SOPPreflightEdge{Source: edge.Source, Target: edge.Target})
 	}
 	repositories = normalizeRepositories(repositories)
+	applyWorkflowReadOnlyRepositories(wf, repositories)
 	out.Repositories = make([]string, 0, len(repositories))
 	for _, repository := range repositories {
 		out.Repositories = append(out.Repositories, cmp.Or(repository.Name, repository.RepositoryID, lang.Text("代码仓库", "Repository")))

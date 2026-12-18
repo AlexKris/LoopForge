@@ -266,9 +266,14 @@ function renderFlowHeader(){
 function renderWorkflowMeta(){
   const workflows=catalogWorkflows();
   const wf=state.workflow;
+  const readOnlyRepos=$('#workflowReadOnlyRepositories');
+  if(readOnlyRepos){
+    readOnlyRepos.checked=!!wf?.readOnlyRepositories;
+    readOnlyRepos.disabled=flowReadOnly(wf);
+  }
   const branchTemplate=$('#workflowWorkBranchTemplate');
-  branchTemplate.value=wf?.workBranchTemplate||'';
-  branchTemplate.disabled=flowReadOnly(wf);
+  branchTemplate.value=wf?.readOnlyRepositories?'':(wf?.workBranchTemplate||'');
+  branchTemplate.disabled=flowReadOnly(wf)||!!wf?.readOnlyRepositories;
   const browserVerification=$('#workflowBrowserVerification');
   browserVerification.checked=!!wf?.browserVerification;
   browserVerification.disabled=flowReadOnly(wf);

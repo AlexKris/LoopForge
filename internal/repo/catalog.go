@@ -744,6 +744,9 @@ func (r *CatalogRepo) putWorkflow(v domain.WorkflowDefinition, publishing bool) 
 		return errors.New("workflow id and name are required")
 	}
 	v.WorkBranchTemplate = strings.TrimSpace(v.WorkBranchTemplate)
+	if v.ReadOnlyRepositories && v.WorkBranchTemplate != "" {
+		return errors.New("只读仓库模式不能同时配置工作分支模板")
+	}
 	if v.WorkBranchTemplate != "" {
 		if err := domain.ValidateWorkBranchTemplate(v.WorkBranchTemplate); err != nil {
 			return err

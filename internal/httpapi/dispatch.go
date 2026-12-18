@@ -105,7 +105,8 @@ func planIssueDispatch(d *deps, req dispatchRequest, issue domain.Issue, respons
 	if workflowID == "" {
 		return issueDispatchPlan{}, HTTPError{http.StatusBadRequest, "issue requires a workflow (bind to LOOP first)"}
 	}
-	if wf, ok := d.repo.Workflow(workflowID); ok {
+	wf, hasWorkflow := d.repo.Workflow(workflowID)
+	if hasWorkflow {
 		if !wf.Generic && !wf.Shared && wf.ProjectID != "" && wf.ProjectID != issue.ProjectID {
 			return issueDispatchPlan{}, HTTPError{http.StatusForbidden, "不能运行其他项目的私有 LOOP"}
 		}
@@ -151,13 +152,20 @@ func planIssueDispatch(d *deps, req dispatchRequest, issue domain.Issue, respons
 		return issueDispatchPlan{}, HTTPError{http.StatusBadRequest, err.Error()}
 	}
 	var repositories []domain.RepositoryContext
+	readOnlyRepos := hasWorkflow && wf.ReadOnlyRepositories
 	for _, repo := range boundRepositories {
 		rc := repositoryRunContext(repo)
 		if selectedWorkBranch := branchSelection.WorkBranchForRepository(repo.ID); selectedWorkBranch != "" {
-			rc.WorkBranch = selectedWorkBranch
-			rc.RequireExistingWorkBranch = true
+			if readOnlyRepos {
+				rc.BaseBranch = selectedWorkBranch
+			} else {
+				rc.WorkBranch = selectedWorkBranch
+				rc.RequireExistingWorkBranch = true
+			}
 		}
-		if scheduled && !rc.RequireExistingWorkBranch {
+		if readOnlyRepos {
+			rc.ReadOnly = true
+		} else if scheduled && !rc.RequireExistingWorkBranch {
 			if integ := domain.NormalizeIntegrateBranch(repo.IntegrateBranch); integ != "" {
 				rc.IntegrateBranch = integ
 				rc.BaseBranch = integ
@@ -260,6 +268,10 @@ func dispatchIssue(d *deps, req dispatchRequest) (domain.Task, error) {
 			input += "\n\nRepository context (frozen, multi-repository): every repository below is checked out side by side; treat them as equals"
 		}
 		for _, rc := range repositories {
+			if rc.ReadOnly {
+				input += fmt.Sprintf("\n- repository: %s (%s)\n  - provider: %s\n  - read-only baseline branch: %s (read-only mode: no work branch is created; do not commit, push, or open a PR/MR)\n  - clone URL: %s\n  - local directory: ./%s (read-only reference checkout)", rc.Name, rc.GongfengProjectID, rc.Provider, rc.BaseBranch, domain.StripURLCredentials(rc.CloneURL), rc.WorkspaceDir)
+				continue
+			}
 			input += fmt.Sprintf("\n- repository: %s (%s)\n  - provider: %s\n  - base branch: %s\n  - clone URL: %s\n  - local directory: ./%s (code changes for this repository MUST be written inside this directory)", rc.Name, rc.GongfengProjectID, rc.Provider, rc.BaseBranch, domain.StripURLCredentials(rc.CloneURL), rc.WorkspaceDir)
 			input += fmt.Sprintf("\n  - merge request target branch: %s", rc.BaseBranch)
 			if rc.RequireExistingWorkBranch {

@@ -11,6 +11,27 @@ import (
 	"agentflow/internal/locale"
 )
 
+// applyWorkflowReadOnlyRepositories locks every bound repository to read-only
+// checkout mode when the LOOP opts into read-only repositories. If the caller
+// selected an existing development branch, that branch becomes the read-only
+// BaseBranch so analysis can target it without creating or pushing a branch.
+func applyWorkflowReadOnlyRepositories(wf domain.WorkflowDefinition, repositories []domain.RepositoryContext) {
+	if !wf.ReadOnlyRepositories {
+		return
+	}
+	for i := range repositories {
+		rc := &repositories[i]
+		if rc.RequireExistingWorkBranch && strings.TrimSpace(rc.WorkBranch) != "" {
+			rc.BaseBranch = strings.TrimSpace(rc.WorkBranch)
+		}
+		rc.ReadOnly = true
+		rc.WorkBranch = ""
+		rc.RequireExistingWorkBranch = false
+		rc.CreateNewWorkBranch = false
+		rc.IntegrateBranch = ""
+	}
+}
+
 // assignWorkBranches gives every repository without a branch the first
 // repository's work branch, else a generated one. A branch the caller
 // explicitly continues or creates belongs to its own repository, and a
@@ -116,6 +137,7 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 	}
 	workflowID := wf.ID
 	repositories = normalizeRepositories(repositories)
+	applyWorkflowReadOnlyRepositories(wf, repositories)
 	if executionContext.ParentRunID == "" || !executionContext.ExecutionPinned || executionContext.WorkspaceRunID == "" {
 		domain.AssignRepositoryDirs(repositories)
 	}

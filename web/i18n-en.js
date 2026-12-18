@@ -1711,6 +1711,8 @@ Object.assign(window.LF_I18N_EN, {
   // LOOP settings panel and notification editor (index.html, notification-editor.js).
   "浏览器验证": "Browser verification",
   "开启后为 LOOP 中的 Agent 准备 Chromium 和 Playwright MCP。": "Prepare Chromium and Playwright MCP for agents in this LOOP.",
+  "只读仓库模式": "Read-only repositories",
+  "开启后仅只读检出目标基线分支，不创建工作分支，也不推送或创建 PR/MR；适用于需求分析、方案设计、代码审查等只读流程。": "Check out target baseline branches read-only without creating work branches, pushing, or opening PRs/MRs. Ideal for requirement analysis, design, and review LOOPs.",
   "本次运行的所有节点共用所选沙箱。选「由 Agent 选择」后，每次运行按项目和任务决定。": "All steps in a run share the selected sandbox. With \u201cLet the agent choose\u201d, each run picks one based on the project and task.",
   "沙箱提供运行工具与依赖。模型和 Git 根据任务责任人的执行凭据认证。": "The sandbox provides runtime tools and dependencies. Models and Git authenticate with the task owner's execution credentials.",
   "LOOP 通知": "LOOP notifications",

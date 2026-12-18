@@ -586,3 +586,35 @@ test('saving from check view avoids clearing check panel and fits canvas on retu
     })
   `), 'returning to canvas fits the newly arranged nodes');
 });
+
+test('read-only repositories switch toggles work branch template and renders read-only delivery state', async (t) => {
+  const app = await loadApp();
+  t.after(app.close);
+  app.evaluate(`
+    switchView('flow');
+    state.workflow={id:'ro-loop',projectId:'project-1',name:'Read-only LOOP',status:'draft',version:1,revision:1,
+      sandboxProfileId:'sandbox-1',workBranchTemplate:'task/{number}-{timestamp}',
+      nodes:[{id:'a',name:'Analyze',type:'script',script:'true',position:{x:100,y:40}}],edges:[]};
+    renderWorkflowMeta();
+  `);
+  const toggle = app.document.querySelector('#workflowReadOnlyRepositories');
+  const template = app.document.querySelector('#workflowWorkBranchTemplate');
+  assert.equal(toggle.checked, false);
+  assert.equal(template.disabled, false);
+  assert.equal(template.value, 'task/{number}-{timestamp}');
+
+  toggle.checked = true;
+  toggle.dispatchEvent(new app.window.Event('change'));
+  assert.equal(app.evaluate('state.workflow.readOnlyRepositories'), true);
+  assert.equal(app.evaluate('state.workflow.workBranchTemplate'), undefined);
+  assert.equal(template.value, '');
+  assert.equal(template.disabled, true);
+
+  toggle.checked = false;
+  toggle.dispatchEvent(new app.window.Event('change'));
+  assert.equal(app.evaluate('state.workflow.readOnlyRepositories'), undefined);
+  assert.equal(template.disabled, false);
+
+  const html = app.evaluate(`deliveryRepoFacts({projectId:'project-1',repositoryIds:['repo-1']}, [{id:'repo-1',name:'reportai',project:'group/reportai',defaultBranch:'master',baseBranch:'master',readOnly:true,workBranch:'',webUrl:''}])`);
+  assert.match(html, /只读（不建分支）/);
+});

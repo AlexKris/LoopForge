@@ -1202,6 +1202,17 @@ function bind(){
     state.workflow.browserVerification=e.target.checked;
     dirty();
   };
+  $('#workflowReadOnlyRepositories').onchange=e=>{
+    if(flowReadOnly())return;
+    if(e.target.checked){
+      state.workflow.readOnlyRepositories=true;
+      delete state.workflow.workBranchTemplate;
+    }else{
+      delete state.workflow.readOnlyRepositories;
+    }
+    renderWorkflowMeta();
+    dirty();
+  };
   $('#workflowWorkBranchTemplate').oninput=e=>{
     if(flowReadOnly())return;
     const template=e.target.value.trim();
