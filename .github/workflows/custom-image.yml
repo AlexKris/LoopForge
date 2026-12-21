@@ -32,7 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           build_date="$(date -u +%Y-%m-%d)"
-          base_version="0.4.5"
+          base_version="0.4.6"
           release_version=""
           release_tag=""
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
