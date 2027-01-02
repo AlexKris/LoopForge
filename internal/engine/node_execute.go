@@ -8,6 +8,7 @@ import (
 	"agentflow/internal/preview"
 	"agentflow/internal/repo"
 	"agentflow/internal/runtime"
+	"agentflow/internal/textclip"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -17,10 +18,32 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
+
+type verificationCommandError struct {
+	gate, command, detail string
+	cause                 error
+}
+
+func (e *verificationCommandError) Error() string {
+	return fmt.Sprintf("verification %s command %q: %v (%s)", e.gate, e.command, e.cause, e.detail)
+}
+
+func (e *verificationCommandError) Unwrap() error { return e.cause }
+
+// Diagnostic output and the command itself can mention unrelated interrupted
+// processes. Only the execution error can justify resuming the same attempt.
+func nodeSandboxInterrupted(err error) bool {
+	var gate *verificationCommandError
+	if errors.As(err, &gate) {
+		err = gate.cause
+	}
+	return !errors.Is(err, runtime.ErrAgentExitUnconfirmed) && runtime.IsSandboxInterrupt(err)
+}
 
 func scriptRouteFile(run domain.Run, nodeID string, attempt int) string {
 	sum := sha256.Sum256([]byte(nodeControlKey(run, nodeID)))
@@ -118,7 +141,7 @@ func (e *Engine) execute(ctx context.Context, runID string) {
 	}
 	var prepareWorkspace func() error
 	if borrowsConversationWorkspace(r) {
-		prepareWorkspace = sync.OnceValue(func() error {
+		prepareWorkspace = sharedWorkspacePreparation(ctx, func() error {
 			return e.prepareBorrowedConversationWorkspace(ctx, r)
 		})
 	}
@@ -255,13 +278,13 @@ func (e *Engine) execute(ctx context.Context, runID string) {
 					})
 					continue
 				}
-				e.stateMu.Lock()
+				unlock := e.lockRunWrite(runID)
 				// A pause flag set just before this park (between the tick's
 				// pause check and here) is superseded by the gate when no
 				// pause checkpoint exists: clear it in the same guarded update
 				// instead of leaving it to block the gate decision.
 				parked, err := e.repo.ParkRunForApproval(r, len(pauseCheckpoints(r)) == 0)
-				e.stateMu.Unlock()
+				unlock()
 				if err != nil {
 					log.Printf("park run %s for approval: %v", runID, err)
 					time.Sleep(80 * time.Millisecond)
@@ -456,7 +479,7 @@ func (e *Engine) bindDockerWorkspace(ctx context.Context, runID, nodeID string, 
 			Message:    fmt.Sprintf("首次运行：正在构建沙箱镜像（%s），通常需要数分钟，完成后才会开始执行", dockerImageBuildLabel(snap)),
 			Attributes: map[string]any{"dockerfileId": dockerfileID(snap)},
 		})
-		e.flushAllObservations()
+		e.flushRunObservations(runID)
 	}
 	started := time.Now()
 	if sb.activeExecutions.Load() == 0 {
@@ -475,7 +498,7 @@ func (e *Engine) bindDockerWorkspace(ctx context.Context, runID, nodeID string, 
 			Message:    fmt.Sprintf("沙箱镜像已就绪，耗时 %s", formatElapsedCN(time.Since(started))),
 			Attributes: map[string]any{"durationMs": time.Since(started).Milliseconds(), "dockerfileId": dockerfileID(snap)},
 		})
-		e.flushAllObservations()
+		e.flushRunObservations(runID)
 	}
 	return nil
 }
@@ -542,6 +565,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 		r.Status = "running"
 		nr.Status = "running"
 		nr.RecoveryState = ""
+		nr.SOPBindingFailed = false
 		if !continuingInterruptedAttempt(nr) {
 			nr.Attempt++
 			// A fresh attempt must not show the previous attempt's output next
@@ -568,7 +592,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 		if ctx.Err() != nil {
 			return
 		}
-		if runtime.IsSandboxInterrupt(err) {
+		if nodeSandboxInterrupted(err) {
 			e.requeueInterruptedNode(runID, node.ID, executionAttempt, executionGeneration)
 			return
 		}
@@ -592,7 +616,13 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	}
 	if len(prepareWorkspace) > 0 && prepareWorkspace[0] != nil && node.Type != "approval" {
 		if err := prepareWorkspace[0](); err != nil {
-			failNode(fmt.Errorf(lang.Text("准备对话工作区：%w", "Prepare the conversation workspace: %w"), err), false)
+			// No user command has started. A persistent preparation error
+			// must consume the normal attempt budget, not requeue forever.
+			// Cancellation still belongs to the scheduler's recovery path.
+			if ctx.Err() == nil {
+				err = fmt.Errorf(lang.Text("准备对话工作区：%w", "Prepare the conversation workspace: %w"), err)
+				e.nodeFailedAt(runID, node, executionAttempt, executionGeneration, err, false)
+			}
 			return
 		}
 	}
@@ -719,7 +749,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			sb.nodeMu.Unlock()
 		}
 	}()
-	sink := func(event domain.TelemetryEvent) { e.observe(runID, node.ID, event) }
+	sink := e.executionSink(runID, node.ID, executionGeneration, executionAttempt)
 	// gateExec runs a verification-gate command. In cloud mode it executes in
 	// the control-plane sandbox; when the Agent is bound to a CLI Runner
 	// (执行器) it is dispatched to that machine so gates run next to the CLI
@@ -740,7 +770,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 		if err != nil {
 			return "", err
 		}
-		return sb.Exec(ctx, spec, gateSink)
+		return runtime.ExecSOPCommand(ctx, sb, spec, gateSink)
 	}
 	current, _ = e.repo.RunProgress(runID)
 	runnerID := e.defaultExecutionRunner(current)
@@ -769,9 +799,11 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	if runnerID != "" {
 		stagingCheckout = !current.UsesConversationWorkspace() && !runner.SupportsIntegrate()
 	}
-	checkoutCtx := runtime.WithRepositoryCacheIn(ctx, sb.Unwrap())
+	checkoutCtx := runtime.WithRepositoryCacheIn(withRepositoryProgress(ctx, sink), sb.Unwrap())
 	if current.UsesConversationWorkspace() {
-		checkoutCtx = runtime.WithSandboxGit(ctx, sb.Unwrap(), gitCredentials)
+		checkoutCtx = runtime.WithSandboxGit(checkoutCtx, sb.Unwrap(), gitCredentials)
+	} else if sb.nativeOnly && !sharesWorkspace(current) {
+		checkoutCtx = context.WithValue(checkoutCtx, nativeCheckoutRootKey{}, sb.Workspace())
 	}
 	repositoryFallback := ""
 	if err := sb.prepareRepositoriesOnce(func() error {
@@ -786,7 +818,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 		}
 		return nil
 	}); err != nil {
-		if ctx.Err() != nil || errors.Is(err, gitwork.ErrWorkBranchExists) || !firstRepositoryAgent(wf, node) {
+		if !gitwork.CanFallbackCheckout(ctx, err) || !allowRepositoryPreparationFallback(current, node) {
 			failNode(err, nodeRejects(node))
 			return
 		}
@@ -900,8 +932,8 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 		if preparationErr != nil {
 			// A remote execution machine prepares its own checkout. Let its
 			// first Agent recover a checkout failure there as well.
-			if e.defaultExecutionRunner(current) == "" || !firstRepositoryAgent(wf, node) || !strings.Contains(preparationErr.Error(), "repositories") || ctx.Err() != nil {
-				failNode(preparationErr, nodeRejects(node))
+			if e.defaultExecutionRunner(current) == "" || !firstRepositoryAgent(wf, node) || !strings.Contains(preparationErr.Error(), "repositories") || !gitwork.CanFallbackCheckout(ctx, preparationErr) {
+				failNode(explainGitAuthFailure(preparationErr, len(gitCredentials.GitHTTPCredentials) > 0), nodeRejects(node))
 				return
 			}
 			repositoryFallback = preparationErr.Error()
@@ -960,6 +992,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	invocationSeq := 0
 	requiresSubmit := false
 	var runOnce func(string) (string, error)
+	var localDSHDiagnostic *string
 	switch node.Type {
 	case "script", "command":
 		runOnce = func(string) (string, error) {
@@ -1000,7 +1033,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 				if err != nil {
 					return "", err
 				}
-				return sb.Exec(ctx, scriptSpec, targetSink)
+				return runtime.ExecSOPCommand(ctx, sb, scriptSpec, targetSink)
 			})
 			if execMachine := e.defaultExecutionRunner(current); execMachine != "" {
 				workspace := runnerWorkspaceRel(current, node.ID)
@@ -1074,6 +1107,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 		}
 		agentLockOwner := workspaceRunID(current)
 		runOnce = func(feedback string) (string, error) {
+			localDSHDiagnostic = nil
 			// Same-role nodes share the Agent's control directories in this
 			// checkout, so their CLI invocations take turns.
 			releaseAgent := e.lockAgentInvocation(agentLockOwner, agent.ID)
@@ -1193,6 +1227,8 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			if cb := sb.credentialSnapshot().CodeBuddy; ex.Kind == "codebuddy" && cb.Sponsored {
 				ex = e.sponsoredExecutor(runID, ex, cb.SponsoredModels, sink)
 			}
+			agentSink, stopProgress := watchAgentProgress(ctx, lang, ex.Kind, sink)
+			defer stopProgress()
 			if execMachine := e.defaultExecutionRunner(current); execMachine != "" {
 				// 执行机器 mode (bind-cli): the responsible user selected a default
 				// execution machine, so the compiled task book, asset bundle, and
@@ -1201,7 +1237,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 				// user's platform API key. Gates follow on the same machine and
 				// workspace. An empty selection keeps the cloud mode below.
 				workspace := runnerWorkspaceRel(current, node.ID)
-				result, dispatchErr := e.dispatchRunnerTask(ctx, execMachine, current, executionGeneration, effectiveNode, sb, workspace, ex, agent, assets, prompt, invocationID, options, sink)
+				result, dispatchErr := e.dispatchRunnerTask(ctx, execMachine, current, executionGeneration, effectiveNode, sb, workspace, ex, agent, assets, prompt, invocationID, options, agentSink)
 				if ex.Kind == "codebuddy" && ctx.Err() == nil {
 					dispatchErr = runtime.ExplainCodeBuddyCredentialRejection(sb.credentialSnapshot().CodeBuddy, result, dispatchErr)
 				}
@@ -1228,7 +1264,14 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			if bindErr != nil {
 				return "", bindErr
 			}
-			result, runErr := e.runner.Run(ctx, sb, invocationID, ex, agent, boundAssets, prompt, options, sink)
+			if ex.Kind == runtime.AgentCLIDeepSeek {
+				// A failed local invocation can return partial model text or
+				// combined stdout/stderr. Keep that output for the user, but
+				// only use this resume's stderr to decide whether to restart.
+				localDSHDiagnostic = new(string)
+				agentSink = dshResumeSink(resumeSessionID, agentSink, localDSHDiagnostic)
+			}
+			result, runErr := e.runner.Run(ctx, sb, invocationID, ex, agent, boundAssets, prompt, options, agentSink)
 			if ex.Kind == "codebuddy" && ctx.Err() == nil {
 				runErr = runtime.ExplainCodeBuddyCredentialRejection(sb.credentialSnapshot().CodeBuddy, result, runErr)
 			}
@@ -1249,6 +1292,13 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	if requiresSubmit {
 		submitPath = gateResultPath(nodeControlKey(current, node.ID), executionAttempt)
 	}
+	dropLostSession := func() bool {
+		diagnostic := output
+		if localDSHDiagnostic != nil {
+			diagnostic = *localDSHDiagnostic
+		}
+		return e.dropLostCLISession(lang, runID, node.ID, diagnostic, err)
+	}
 	for iteration := 1; iteration <= maxIterations; iteration++ {
 		lastIteration = iteration
 		if requiresSubmit {
@@ -1266,7 +1316,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			}
 		}
 		output, err = runOnce(loopFeedback)
-		if e.dropLostCLISession(lang, runID, node.ID, output, err) {
+		if dropLostSession() {
 			output, err = runOnce("")
 		}
 		if errors.Is(err, preview.ErrNoFrontendRepositories) {
@@ -1288,7 +1338,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 						_ = clearGateResult(sb.Workspace(), submitPath)
 					}
 				}
-				e.flushAllObservations()
+				e.flushRunObservations(runID)
 				resumable, _ := e.repo.RunProgress(runID)
 				sessionID := ""
 				if nr := resumable.Nodes[node.ID]; nr != nil {
@@ -1300,7 +1350,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 					e.observe(runID, node.ID, domain.TelemetryEvent{Category: "verification", Name: "gate.submit.missing", Phase: "progress", Level: "warn", Message: firstProblem + lang.Text("，恢复同一 CLI session 要求重新提交", ". Resuming the same CLI session to request a submission."), Attributes: map[string]any{"iteration": iteration, "sessionId": sessionID}})
 					prevOutput := output
 					output, err = runOnce(gateMissingRetryMarker)
-					if e.dropLostCLISession(lang, runID, node.ID, output, err) {
+					if dropLostSession() {
 						output, err = runOnce("")
 					} else if err == nil && domain.HasKnowledgeCitationMarkers(prevOutput) && !domain.HasKnowledgeCitationMarkers(output) {
 						output = prevOutput
@@ -1337,7 +1387,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 						if strings.EqualFold(candidate.gate.Mode, "manual") || strings.EqualFold(candidate.gate.Mode, "submit") {
 							continue
 						}
-						if joinGateCommands(candidate.gate.Commands, effectiveNode.ArtifactOutputs) == "" {
+						if verificationCommand(candidate.gate, effectiveNode.ArtifactOutputs) == "" {
 							continue
 						}
 						skippedGates++
@@ -1410,7 +1460,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 					e.observe(runID, node.ID, domain.TelemetryEvent{Category: "verification", Name: "gate.mr.passed", Phase: "finish", Message: lang.Text("门禁通过：", "Gate passed: ") + gate.Name, Attributes: map[string]any{"gateId": gate.ID, "gateName": gate.Name, "iteration": iteration}})
 					continue
 				}
-				gateCmd := joinGateCommands(gate.Commands, effectiveNode.ArtifactOutputs)
+				gateCmd := verificationCommand(gate, effectiveNode.ArtifactOutputs)
 				if gateCmd == "" {
 					continue
 				}
@@ -1441,12 +1491,12 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 				if verifyErr != nil {
 					detail := strings.TrimSpace(verifyOutput)
 					if len(detail) > 2_000 {
-						detail = detail[len(detail)-2_000:]
+						detail = textclip.Suffix(detail, 2_000)
 					}
 					if detail == "" {
 						detail = "no command output"
 					}
-					err = fmt.Errorf("verification %s command %q: %w (%s)", gate.Name, gateCmd, verifyErr, detail)
+					err = &verificationCommandError{gate: gate.Name, command: gateCmd, cause: verifyErr, detail: detail}
 					failedAction = candidate.onFailure
 					gateRejected = failedAction == "reject"
 				}
@@ -1455,7 +1505,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 				}
 			}
 		}
-		if errors.Is(err, errRunnerExitUnconfirmed) {
+		if errors.Is(err, errRunnerExitUnconfirmed) || runtime.IsAgentTimeout(err) {
 			// Do not self-correct, reject upstream or start another writer.
 			failNode(err, false)
 			return
@@ -1476,7 +1526,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	e.attachLoopRetro(runID, node.ID, retroWorkspace, lastIteration, err, failedAction)
 	if err != nil {
 		frozen := e.freezeAvailableArtifacts(runID, effectiveNode, executionAttempt, executionGeneration, sb.Workspace(), outputs, output)
-		if ctx.Err() != nil || runtime.IsSandboxInterrupt(err) {
+		if ctx.Err() != nil || nodeSandboxInterrupted(err) {
 			if ctx.Err() == nil {
 				e.requeueInterruptedNode(runID, node.ID, executionAttempt, executionGeneration)
 			}
@@ -1487,9 +1537,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			return
 		}
 		commitWaiting := func(mutate func(*domain.Run)) bool {
-			writeErr := repo.RetryDeadlock(func() error {
-				return e.updateRunErr(runID, mutate)
-			})
+			writeErr := e.updateRunErr(runID, mutate)
 			if writeErr == nil || errors.Is(writeErr, repo.ErrRunLeaseLost) || errors.Is(writeErr, repo.ErrRunLeaseHeld) {
 				return true
 			}
@@ -1756,10 +1804,21 @@ func (e *Engine) dropLostCLISession(lang locale.Language, runID, nodeID, output 
 	return dropped
 }
 
+// dsh prints this diagnostic on a failed --session-id resume. A successful
+// response can quote the same text when explaining an earlier failure.
+var missingDSHSession = regexp.MustCompile(`(?i)\bdsh: session "([^"\r\n]+)" does not exist; omit --session-id to start a new session\b`)
+
 func lostCLISession(output string, err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, runtime.ErrAgentExitUnconfirmed) || runtime.IsAgentTimeout(err) {
+		return false
+	}
 	msg := strings.ToLower(output)
 	if err != nil {
 		msg += "\n" + strings.ToLower(err.Error())
+		if missingDSHSession.MatchString(msg) {
+			return true
+		}
 	}
 	return strings.Contains(msg, "no conversation found") ||
 		strings.Contains(msg, "session not found") ||
@@ -1828,37 +1887,7 @@ func clipHumanGateDetail(detail string) string {
 	if len(detail) <= limit {
 		return detail
 	}
-	return detail[:limit] + "…"
-}
-
-// joinGateCommands binds each configured gate command against the node's
-// artifact contracts and joins them into a single script so the gate runs as
-// one shell/process invocation instead of one invocation per line. Running
-// each line as an independent `sh -lc` call previously broke any multi-line
-// construct a user wrote into a gate (if/for/function blocks, line
-// continuations, heredocs, ...) with confusing "unexpected end of file" /
-// "unexpected token" syntax errors, because a block that only makes sense as
-// a whole was split across unrelated shell invocations. Joining preserves
-// per-line bindings (artifact-aware grep, git diff excludes) while letting
-// multi-line control flow work as a normal shell script. `set -e` is
-// prepended for multi-command gates so the first failing statement still
-// aborts the remaining commands, matching the previous fail-fast behavior.
-func joinGateCommands(commands []string, artifacts []domain.ArtifactContract) string {
-	bound := make([]string, 0, len(commands))
-	for _, cmd := range commands {
-		trimmed := strings.TrimSpace(cmd)
-		if trimmed == "" {
-			continue
-		}
-		bound = append(bound, bindVerificationCommand(trimmed, artifacts))
-	}
-	if len(bound) == 0 {
-		return ""
-	}
-	if len(bound) == 1 {
-		return bound[0]
-	}
-	return "set -e\n" + strings.Join(bound, "\n")
+	return textclip.Prefix(detail, limit) + "…"
 }
 
 // agentLoopSkipMessage explains why a failed iteration does not self-correct.

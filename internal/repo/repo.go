@@ -23,6 +23,7 @@ import (
 )
 
 var (
+	ErrRunIDConflict     = errors.New("run ID already exists")
 	ErrRunDecisionStale  = errors.New("run changed before the decision was committed")
 	ErrRunLeaseHeld      = errors.New("run lease is held by another instance")
 	ErrRunLeaseLost      = errors.New("run lease ownership or generation changed")
@@ -73,6 +74,14 @@ func (d *deps) sqlExecutionContextJSONText(path string) string {
 func (d *deps) locking(q *gorm.DB) *gorm.DB {
 	if d.isMySQL() {
 		return q.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	return q
+}
+
+// lockingSkipLocked is for periodic sweeps that can revisit busy rows next tick.
+func (d *deps) lockingSkipLocked(q *gorm.DB) *gorm.DB {
+	if d.isMySQL() {
+		return q.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
 	}
 	return q
 }

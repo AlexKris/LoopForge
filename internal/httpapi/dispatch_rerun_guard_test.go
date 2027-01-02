@@ -34,6 +34,17 @@ func TestFailedRerunPreservesExistingIssueStatusAndReleasesTask(t *testing.T) {
 	e := engine.New(s, runtime.NewManager(filepath.Join(root, "workspaces")))
 	h := New(s, e, tracker.NewService(), "", "")
 
+	if err := s.PutRepository(domain.Repository{
+		ID:            "repo-rerun-guard",
+		ProjectID:     "platform",
+		Name:          "repo-rerun-guard",
+		Provider:      "gitlab",
+		CloneURL:      "https://example.invalid/platform/repo-rerun-guard.git",
+		DefaultBranch: "main",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	issue := domain.Issue{
 		ID:             "iss-rerun-keep-active",
 		ProjectID:      "platform",
@@ -43,6 +54,7 @@ func TestFailedRerunPreservesExistingIssueStatusAndReleasesTask(t *testing.T) {
 		Title:          "Active requirement",
 		Status:         "in_progress",
 		WorkflowID:     wf.ID,
+		RepositoryID:   "repo-rerun-guard",
 		AssigneeUserID: 1,
 		LatestTaskID:   "task-running-1",
 	}

@@ -53,26 +53,59 @@ function bindIssueDeletionContext(root){
   });
 }
 const issueStatuses=[['backlog','Backlog'],['todo','Todo'],['in_progress','In progress'],['in_review','In review'],['done','Done'],['closed','Closed'],['blocked','Blocked'],['cancelled','Cancelled']];
-function latestIssueTask(i){
-  const tasks=(state.data.tasks||[]).filter(t=>t.issueId===i.id);
-  if(tasks.length){
-    tasks.sort((a,b)=>new Date(b.createdAt||0)-new Date(a.createdAt||0)||String(b.id).localeCompare(String(a.id)));
-    return tasks[0];
+// The list and dashboard compute several badges and sort keys per issue.
+// Index the current arrays once per synchronous render. Never retain indexes
+// between renders: polling and the drawer can also update rows in place.
+let issueRenderIndex;
+function withIssueRenderIndex(render){
+  const previous=issueRenderIndex;
+  const issuesByProject=new Map(),children=new Map(),byId=new Map();
+  const tasks=new Map(),runs=new Map(),taskById=new Map(),runById=new Map();
+  const append=(groups,key,row)=>{
+    if(!groups.has(key))groups.set(key,[]);
+    groups.get(key).push(row);
+  };
+  for(const issue of state.data.issues||[]){
+    if(!byId.has(issue.id))byId.set(issue.id,issue);
+    if(!issuesByProject.has(issue.projectId))issuesByProject.set(issue.projectId,new Map());
+    issuesByProject.get(issue.projectId).set(issue.id,issue);
+    if(issue.parentId&&issue.id!==issue.parentId)append(children,issue.parentId,issue);
   }
-  return (state.data.tasks||[]).find(x=>x.id===i.latestTaskId)||null;
+  for(const task of state.data.tasks||[]){
+    append(tasks,task.issueId,task);
+    if(!taskById.has(task.id))taskById.set(task.id,task);
+  }
+  for(const run of state.data.runs||[]){
+    if(!run.executionContext?.parentRunId)append(runs,run.executionContext?.issueId,run);
+    if(!runById.has(run.id))runById.set(run.id,run);
+  }
+  issueRenderIndex={issuesByProject,children,byId,tasks,runs,taskById,runById};
+  try{return render()}finally{issueRenderIndex=previous}
+}
+function issueTasksForList(id){
+  return issueRenderIndex?(issueRenderIndex.tasks.get(id)||[]):(state.data.tasks||[]).filter(t=>t.issueId===id);
+}
+function issueRootRunsForList(id){
+  return issueRenderIndex?(issueRenderIndex.runs.get(id)||[]):(state.data.runs||[]).filter(r=>r.executionContext?.issueId===id&&!r.executionContext?.parentRunId);
+}
+function latestIssueTask(i){
+  const tasks=issueTasksForList(i.id);
+  if(tasks.length){
+    return [...tasks].sort((a,b)=>new Date(b.createdAt||0)-new Date(a.createdAt||0)||String(b.id).localeCompare(String(a.id)))[0];
+  }
+  const task=issueRenderIndex?issueRenderIndex.taskById.get(i.latestTaskId):(state.data.tasks||[]).find(x=>x.id===i.latestTaskId);
+  return task||null;
 }
 function latestIssueRun(i, task){
-  const runs=state.data.runs||[];
   if(task){
-    const hit=runs.find(x=>x.id===task.runId);
+    const hit=issueRenderIndex?issueRenderIndex.runById.get(task.runId):(state.data.runs||[]).find(x=>x.id===task.runId);
     if(hit)return hit;
   }
   // issueNumber is not unique: Gongfeng uses IID, TAPD uses per-project local numbers.
   // Matching on number steals another issue's succeeded run (e.g. gf #23 vs TAPD #23).
-  const linked=runs.filter(r=>r.executionContext?.issueId===i.id&&!r.executionContext?.parentRunId);
+  const linked=issueRootRunsForList(i.id);
   if(!linked.length)return null;
-  linked.sort((a,b)=>new Date(b.createdAt||0)-new Date(a.createdAt||0));
-  return linked[0];
+  return [...linked].sort((a,b)=>new Date(b.createdAt||0)-new Date(a.createdAt||0))[0];
 }
 function issueExecution(i){
   const p=(state.data.projects||[]).find(x=>x.id===i.projectId),task=latestIssueTask(i),run=latestIssueRun(i,task)||(state.issueDetailData?.run?.id&&state.issueDetailData.issue?.id===i.id?state.issueDetailData.run:null),workflowId=i.workflowId||defaultSOPForIssue(i),w=(state.data.workflows||[]).find(x=>x.id===workflowId);
@@ -175,8 +208,8 @@ function clientIssueLanes(issue){
     return state.issueDetailData.requirement.lanes;
   }
   const bindings=effectiveIssueSOPBindings(issue);
-  const tasks=(state.data.tasks||[]).filter(t=>t.issueId===issue.id);
-  const runs=(state.data.runs||[]).filter(r=>r.executionContext?.issueId===issue.id&&!r.executionContext?.parentRunId);
+  const tasks=issueTasksForList(issue.id);
+  const runs=issueRootRunsForList(issue.id);
   const by={};
   const ensure=(wfId,meta)=>{
     if(!by[wfId])by[wfId]={lane:meta.lane||'other',label:meta.label||wfId,workflowId:wfId,workflowName:meta.label||wfId,status:'not_started',started:false,runCount:0,tokens:0,assigneeUserId:meta.assigneeUserId||0,bindingId:meta.bindingId||'',handoff:meta.handoff||[],order:meta.order||0,dependsOn:meta.dependsOn||[]};
@@ -357,9 +390,29 @@ function issueOutcome(i){
   if(issueWithoutSOP(i))return{key:'idle',short:'未开始',title:'尚未开始',body:'这条需求不使用 LOOP，在对话里澄清需求、直接改代码；定时任务不会自动认领它。'};
   return{key:'idle',short:'未开始',title:'尚未执行',body:'触发后会按 LOOP 执行。未绑定仓库时会先确认绑定。'};
 }
-function issueIdForRun(runId){
-  const run=(state.data.runs||[]).find(r=>r.id===runId)||(state.activeRun?.id===runId?state.activeRun:null);
-  return run?.executionContext?.issueId||(state.data.tasks||[]).find(t=>t.runId===runId)?.issueId||null
+// A nested LOOP can inherit the issue id without owning a task. Keep the
+// nearest issue, but continue to its dispatch task for the approval list.
+function runIssueLink(runId,current,index){
+  const seen=new Set();
+  let issueId=null,projectId='';
+  while(runId&&!seen.has(runId)){
+    seen.add(runId);
+    const run=current?.id===runId?current:
+      (index?index.runs.get(runId):(state.data.runs||[]).find(r=>r.id===runId))||
+      (state.activeRun?.id===runId?state.activeRun:null);
+    const ctx=run?.executionContext;
+    if(ctx?.projectId&&projectId&&ctx.projectId!==projectId)break;
+    projectId=projectId||ctx?.projectId;
+    issueId=issueId||ctx?.issueId;
+    if(issueId&&!index)break;
+    const task=index?index.tasks.get(runId):(state.data.tasks||[]).find(t=>t.runId===runId);
+    if(task?.issueId)return {issueId:issueId||task.issueId,task};
+    runId=ctx?.parentRunId;
+  }
+  return {issueId:issueId||null};
+}
+function issueIdForRun(runId,run){
+  return runIssueLink(runId,run).issueId;
 }
 function gongfengIssueClosed(i){
   return String(i?.source||'').toLowerCase()==='gongfeng' && String(i?.externalRef?.externalState||'').toLowerCase()==='closed';
@@ -425,7 +478,7 @@ function issueMergedDelivery(i){
 function conversationWorkspaceIssue(i,run=issueExecution(i).run){
   if(!i||latestIssueTask(i))return false;
   if(run&&run.kind!=='workspace')return false;
-  const runs=(state.data.runs||[]).filter(r=>r.executionContext?.issueId===i.id&&!r.executionContext?.parentRunId);
+  const runs=issueRootRunsForList(i.id);
   if(runs.some(r=>r.kind!=='workspace'))return false;
   return run?.kind==='workspace'||runs.length>0||!!String(i.conversationSessionId||'').trim();
 }
@@ -476,12 +529,14 @@ function issueExecutionBlocked(i){
 function issueStatusCompleted(i){return ['done','closed','completed'].includes(String(i?.status||'').trim().toLowerCase())}
 function issueChildren(issue){
   if(!issue?.id)return[];
-  return (state.data.issues||[]).filter(x=>x.id!==issue.id&&x.projectId===issue.projectId&&x.parentId===issue.id).sort((a,b)=>(a.number||0)-(b.number||0));
+  const candidates=issueRenderIndex?issueRenderIndex.children.get(issue.id)||[]:state.data.issues||[];
+  return candidates.filter(x=>x.id!==issue.id&&x.projectId===issue.projectId&&x.parentId===issue.id).sort((a,b)=>(a.number||0)-(b.number||0));
 }
 function issueUnmetPrerequisites(issue){
   if(!issue?.id)return[];
-  const byId=new Map((state.data.issues||[]).filter(x=>x.projectId===issue.projectId).map(x=>[x.id,x]));
-  const deps=(issue.dependsOn||[]).map(id=>byId.get(id)).filter(dep=>dep&&dep.id!==issue.id&&!issueStatusCompleted(dep)).map(dep=>({issue:dep,relation:'dependency'}));
+  const byId=issueRenderIndex?issueRenderIndex.issuesByProject.get(issue.projectId)
+    :new Map((state.data.issues||[]).filter(x=>x.projectId===issue.projectId).map(x=>[x.id,x]));
+  const deps=(issue.dependsOn||[]).map(id=>byId?.get(id)).filter(dep=>dep&&dep.id!==issue.id&&!issueStatusCompleted(dep)).map(dep=>({issue:dep,relation:'dependency'}));
   const children=issueChildren(issue).filter(child=>!issueStatusCompleted(child)&&child.status!=='cancelled').map(child=>({issue:child,relation:'child'}));
   return [...deps,...children];
 }

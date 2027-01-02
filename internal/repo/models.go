@@ -308,7 +308,7 @@ func (sharedScheduleVersionRow) TableName() string { return "shared_schedule_ver
 
 type issueRow struct {
 	ID             string     `gorm:"column:id;primaryKey;size:64"`
-	ProjectID      string     `gorm:"column:project_id;index:idx_issues_project_status;size:64"`
+	ProjectID      string     `gorm:"column:project_id;index:idx_issues_project_status,priority:1;size:64"`
 	Number         int        `gorm:"column:number"`
 	Title          string     `gorm:"column:title;size:512"`
 	Status         string     `gorm:"column:status;index:idx_issues_project_status,priority:2;size:32"`
@@ -570,7 +570,7 @@ type runnerTaskRow struct {
 	ID           string     `gorm:"column:id;primaryKey;size:64"`
 	RunnerID     string     `gorm:"column:runner_id;index:idx_runner_tasks_runner;size:64"`
 	Provider     string     `gorm:"column:provider;index:idx_runner_tasks_dispatch,priority:2;size:64"`
-	Status       string     `gorm:"column:status;index:idx_runner_tasks_dispatch;index:idx_runner_tasks_lease;size:32"`
+	Status       string     `gorm:"column:status;index:idx_runner_tasks_dispatch;index:idx_runner_tasks_lease,priority:1;size:32"`
 	LeaseOwner   string     `gorm:"column:lease_owner;size:64"`
 	LeaseUntil   *time.Time `gorm:"column:lease_until;index:idx_runner_tasks_lease,priority:2"`
 	DesiredState string     `gorm:"column:desired_state;size:32"`
@@ -587,7 +587,7 @@ type runnerTaskEventRow struct {
 	TaskID string     `gorm:"column:task_id;primaryKey;size:64"`
 	Seq    int64      `gorm:"column:seq;primaryKey"`
 	Type   string     `gorm:"column:type;size:32"`
-	Data   string     `gorm:"column:data;type:text"`
+	Data   string     `gorm:"column:data;type:mediumtext"`
 	Ts     *time.Time `gorm:"column:ts"`
 }
 

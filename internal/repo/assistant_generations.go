@@ -80,6 +80,21 @@ func (r *AssistantRepo) PeekAssistantGeneration(userID int64, sessionID string) 
 	return decodeGeneration(row), true
 }
 
+// RunningSessionVersion returns the transcript version for this exact turn.
+// A concurrent replacement or a failed read must force normal recovery.
+func (r *AssistantRepo) RunningSessionVersion(owner int64, session, turn string) (time.Time, bool) {
+	if owner <= 0 || session == "" || turn == "" {
+		return time.Time{}, false
+	}
+	var index struct{ UpdatedAt time.Time }
+	err := r.DB.Table("assistant_sessions AS s").
+		Select("s.updated_at").
+		Joins("JOIN assistant_generations AS g ON g.session_id = s.id AND g.user_id = s.user_id").
+		Where("s.id = ? AND s.user_id = ? AND g.generation_id = ? AND g.status = ?", session, owner, turn, "running").
+		Take(&index).Error
+	return index.UpdatedAt.UTC(), err == nil && !index.UpdatedAt.IsZero()
+}
+
 // CompletedAssistantGeneration returns the small status response for a reply
 // the client already has. A new or running turn must use the normal recovery path.
 func (r *AssistantRepo) CompletedAssistantGeneration(userID int64, sessionID, generationID string) (domain.AssistantGeneration, time.Time, bool) {
@@ -200,8 +215,7 @@ func (r *AssistantRepo) generationClock() any {
 	return time.Now().UTC()
 }
 
-// BeginAssistantGeneration may lock a session that does not exist yet; two
-// first messages to new sessions can deadlock on that gap and are retried.
+// A first message writes the session and claims its generation atomically.
 func (r *AssistantRepo) BeginAssistantGeneration(g domain.AssistantGeneration, pending ...domain.AssistantSession) error {
 	return r.BeginAssistantGenerationAtVersion(g, nil, pending...)
 }
@@ -222,6 +236,9 @@ func (r *AssistantRepo) BeginAssistantGenerationAtVersion(g domain.AssistantGene
 			}
 			if len(pending) > 0 {
 				next := pending[0]
+				if assistantRecordID(next.ID) != g.SessionID {
+					return ErrAssistantSessionVersion
+				}
 				next.ExecutionTargetLocked = true
 				// A pending turn can carry a title read before the user renamed it.
 				next.TitleEdited = false
@@ -243,7 +260,7 @@ func (r *AssistantRepo) BeginAssistantGenerationAtVersion(g domain.AssistantGene
 				base := *r.deps
 				base.DB = tx
 				scoped.deps = &base
-				if err := scoped.putAssistantSession(g.UserID, next, g.ClientRequestID); err != nil {
+				if err := scoped.writeAssistantSession(g.UserID, next, old, g.ClientRequestID); err != nil {
 					return err
 				}
 			} else if session.ID != "" {
@@ -281,7 +298,7 @@ func (r *AssistantRepo) BeginAssistantGenerationAtVersion(g domain.AssistantGene
 				}
 			}
 			return checkpointAssistantDiagnostics(tx, g, nil)
-		})
+		}, r.admissionTxOptions()...)
 	})
 }
 func (r *AssistantRepo) CheckpointAssistantGeneration(g domain.AssistantGeneration, diagnostics ...domain.AssistantDiagnostics) error {

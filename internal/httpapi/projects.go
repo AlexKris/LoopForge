@@ -38,8 +38,9 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 	if r.Method == http.MethodPut || r.Method == http.MethodPost {
 		var body struct {
 			domain.Project
-			TAPDClear  bool `json:"tapdClear"`
-			CreateOnly bool `json:"createOnly"`
+			AutoSyncEnabled *bool `json:"autoSyncEnabled"`
+			TAPDClear       bool  `json:"tapdClear"`
+			CreateOnly      bool  `json:"createOnly"`
 		}
 		if !decode(c, &body) {
 			return
@@ -50,6 +51,13 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 		}
 		v := body.Project
 		existing, exists := h.repo.Project(v.ID)
+		if body.AutoSyncEnabled != nil {
+			v.AutoSyncEnabled = *body.AutoSyncEnabled
+		} else if exists {
+			// Older clients and project forms that do not know this field must
+			// not silently turn automatic sync off.
+			v.AutoSyncEnabled = existing.AutoSyncEnabled
+		}
 		if !exists {
 			if err := domain.ValidateResourceID(v.ID); err != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "项目" + err.Error()})
@@ -311,12 +319,12 @@ func (h *projectsHandlers) projectForArchive(c *gin.Context) (domain.Project, in
 
 func (h *projectsHandlers) projectDeleteBlockers(projectID string) []string {
 	var out []string
-	runs, err := h.repo.RunSummariesFor(domain.AnalyticsFilter{ProjectIDs: []string{projectID}}, "")
+	runs, err := h.repo.RunSummaryHeadersFor(domain.AnalyticsFilter{ProjectIDs: []string{projectID}}, "")
 	if err != nil {
 		return []string{"运行记录无法读取"}
 	}
 	active := 0
-	for _, run := range h.repo.FilterRunsByProject(runs, projectID) {
+	for _, run := range runs {
 		if !domain.TerminalRunStatus(run.Status) {
 			active++
 		}

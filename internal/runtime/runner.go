@@ -3,6 +3,7 @@ package runtime
 import (
 	"agentflow/internal/domain"
 	"agentflow/internal/managedcli"
+	"agentflow/internal/textclip"
 	"context"
 	"errors"
 	"fmt"
@@ -13,7 +14,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 )
 
 var defaultSOPNodeStallTimeout = 30 * time.Minute
@@ -22,17 +22,14 @@ var defaultSOPNodeStallTimeout = 30 * time.Minute
 // silent (no stdout, stderr, or telemetry events) before being terminated as
 // stalled. Set AGENTFLOW_SOP_NODE_STALL_TIMEOUT=0 to disable.
 func SOPNodeStallTimeout() time.Duration {
-	raw := strings.TrimSpace(os.Getenv("AGENTFLOW_SOP_NODE_STALL_TIMEOUT"))
-	if raw == "" {
-		return defaultSOPNodeStallTimeout
-	}
-	if raw == "0" {
-		return 0
-	}
-	if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+	return configuredProcessTimeout("AGENTFLOW_SOP_NODE_STALL_TIMEOUT", defaultSOPNodeStallTimeout)
+}
+
+func configuredProcessTimeout(name string, fallback time.Duration) time.Duration {
+	if d, err := time.ParseDuration(strings.TrimSpace(os.Getenv(name))); err == nil && d >= 0 {
 		return d
 	}
-	return defaultSOPNodeStallTimeout
+	return fallback
 }
 
 type ExecutorRunner struct{}
@@ -136,9 +133,8 @@ func (r *ExecutorRunner) Run(ctx context.Context, sb Sandbox, invocationID strin
 	stopHookObservation := startHookObservation(execCtx, compiled, sink)
 	defer stopHookObservation()
 	var stoppedAfterDrain atomic.Bool
-	var stalledOut atomic.Bool
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
+	var inactivity sopInactivity
+	inactivity.touch()
 	go func() {
 		if waitForProcessTerminalDrain(execCtx, adapter.Completed(), nil) {
 			stoppedAfterDrain.Store(true)
@@ -146,35 +142,58 @@ func (r *ExecutorRunner) Run(ctx context.Context, sb Sandbox, invocationID strin
 		}
 	}()
 	stallTimeout := SOPNodeStallTimeout()
-	if stallTimeout > 0 {
+	inactivity.watch(execCtx, cancel, stallTimeout)
+	command = WithCommandActivity(command, inactivity.touch)
+	handleEvent := func(event domain.TelemetryEvent) {
+		inactivity.touch()
+		adapter.Handle(event)
+	}
+	var gateResult chan *AgentStop
+	var dockerExit string
+	gateCtx, stopGate := context.WithCancel(execCtx)
+	defer stopGate()
+	if stop := WatchAgentGate(gateCtx, sb.Workspace(), options.GateResultPath); stop != nil {
+		gateResult = make(chan *AgentStop, 1)
+		command.gracefulAgentStop = true
+		if driver == domain.SandboxDriverDocker {
+			command.runnerDockerExit = &dockerExit
+		}
 		go func() {
-			checkInterval := min(stallTimeout/4, 30*time.Second)
-			if checkInterval < 50*time.Millisecond {
-				checkInterval = 50 * time.Millisecond
-			}
-			ticker := time.NewTicker(checkInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-execCtx.Done():
-					return
-				case now := <-ticker.C:
-					if time.Duration(now.UnixNano()-lastActivity.Load()) >= stallTimeout {
-						stalledOut.Store(true)
-						cancel()
-						return
-					}
-				}
+			select {
+			case reason := <-stop:
+				cancel()
+				gateResult <- &reason
+			case <-gateCtx.Done():
+				gateResult <- PendingAgentStop(stop)
 			}
 		}()
 	}
-	handleEvent := func(event domain.TelemetryEvent) {
-		lastActivity.Store(time.Now().UnixNano())
-		adapter.Handle(event)
-	}
 	raw, err := sb.Exec(execCtx, command, handleEvent)
-	adapter.finishCodeBuddyStream()
-	if stalledOut.Load() && ctx.Err() == nil {
+	stopGate()
+	var stopped *AgentStop
+	if gateResult != nil {
+		stopped = <-gateResult
+	}
+	adapter.finishProcessStream()
+	// A valid gate cannot acknowledge process exit.
+	// A failed supervisor stop or an interrupted unsupervised Docker exec
+	// must block all automatic retries, including protocol-drain races.
+	if command.runnerDockerExit != nil && (dockerExit == domain.RunnerDockerExitUnconfirmed ||
+		execCtx.Err() != nil && dockerExit != domain.RunnerDockerExitConfirmed) {
+		return clipExecutorOutput(strings.TrimSpace(adapter.VisibleOutput())), ErrAgentExitUnconfirmed
+	}
+	if stopped != nil {
+		output := clipExecutorOutput(strings.TrimSpace(adapter.VisibleOutput()))
+		if ctx.Err() != nil {
+			return output, ctx.Err()
+		}
+		stopped.Report(adapter.emit)
+		if stopped.Err != nil {
+			return output, stopped.Err
+		}
+		stoppedAfterDrain.Store(true)
+	}
+	if inactivity.stalled.Load() && ctx.Err() == nil {
 		return clipExecutorOutput(strings.TrimSpace(adapter.VisibleOutput())), fmt.Errorf("executor produced no output for %s (stall timeout)", stallTimeout)
 	}
 	if stoppedAfterDrain.Load() && ctx.Err() == nil {
@@ -204,7 +223,9 @@ func (r *ExecutorRunner) Run(ctx context.Context, sb Sandbox, invocationID strin
 		return clipExecutorOutput(output), err
 	}
 	if output != "" {
-		if command.codexSOP != nil {
+		// A dsh text frame can precede more tool or model work. Until its
+		// final frame arrives, keep the exit error alongside partial output.
+		if command.codexSOP != nil || (ex.Kind == AgentCLIDeepSeek && !adapter.Finished()) {
 			return clipExecutorOutput(output), err
 		}
 		return clipExecutorOutput(output), nil
@@ -302,6 +323,7 @@ func (r *ExecutorRunner) PrepareRemote(workspace string, inv RemoteInvocation) (
 		command.HookOutput = compiled.HookOutput
 	}
 	command = WithCommandEnvironment(command, hookExecutionEnvironment(inv.Options.Repositories))
+	command.gracefulAgentStop = inv.Options.GateResultPath != ""
 	return &PreparedRemote{Command: withBwrapManagedCLI(command, driver)}, nil
 }
 
@@ -351,22 +373,8 @@ func appendTaskPromptToSystemFile(workspace, agentRel, prompt string) error {
 
 const maxExecutorOutputBytes = 32 << 10
 
-// clipOnRuneBoundary cuts s to at most n bytes without splitting a UTF-8
-// sequence. It backs off at most utf8.UTFMax-1 bytes, so malformed input
-// cannot shrink the result to nothing.
 func clipOnRuneBoundary(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	end := n
-	for i := 0; i < utf8.UTFMax-1 && end > 0 && !utf8.RuneStart(s[end]); i++ {
-		end--
-	}
-	if !utf8.RuneStart(s[end]) {
-		// Not valid UTF-8 here anyway; keep the byte cut.
-		end = n
-	}
-	return s[:end]
+	return textclip.Prefix(s, n)
 }
 
 func clipExecutorOutput(s string) string {

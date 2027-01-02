@@ -36,14 +36,25 @@ func (r *ProjectsRepo) lockProjectInTx(tx *gorm.DB, id string) error {
 // Projects lists live projects; deleted (archived) ones are left out. Project
 // still returns an archived project so its history and restore keep working.
 func (r *ProjectsRepo) Projects() []domain.Project {
+	projects, _ := r.ProjectsWithMemberships()
+	return projects
+}
+
+// ProjectsWithMemberships surfaces failures from either directory read.
+// Authorization must never treat a failed membership query as an open project.
+func (r *ProjectsRepo) ProjectsWithMemberships() ([]domain.Project, error) {
 	var rows []projectRow
 	if err := r.DB.Find(&rows).Error; err != nil {
-		return []domain.Project{}
+		return []domain.Project{}, err
 	}
 	var memberRows []projectMemberRow
 	members := map[string][]domain.ProjectMember{}
 	if len(rows) > 0 {
-		_ = r.DB.Order("user_id").Find(&memberRows).Error
+		if err := r.DB.Order("user_id").Find(&memberRows).Error; err != nil {
+			// Projects also serves callers without an error result. Never turn
+			// a roster outage into a list of apparently open projects.
+			return []domain.Project{}, err
+		}
 		for _, member := range memberRows {
 			members[member.ProjectID] = append(members[member.ProjectID], domain.ProjectMember{UserID: member.UserID, Role: member.Role})
 		}
@@ -71,7 +82,7 @@ func (r *ProjectsRepo) Projects() []domain.Project {
 		out = append(out, project)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
+	return out, nil
 }
 
 func (r *ProjectsRepo) Project(id string) (domain.Project, bool) {
@@ -190,13 +201,16 @@ func projectIDConflict() error {
 }
 
 func (r *ProjectsRepo) writeProject(v domain.Project, createOnly bool) error {
+	// Lock the parent before reading or replacing its members, as join approval
+	// does. READ COMMITTED avoids locking unrelated missing IDs and member gaps.
 	return r.DB.Transaction(func(tx *gorm.DB) error {
 		var current projectRow
 		err := r.locking(tx).Where("id = ?", v.ID).Take(&current).Error
-		if err != nil && err != gorm.ErrRecordNotFound {
+		missing := errors.Is(err, gorm.ErrRecordNotFound)
+		if err != nil && !missing {
 			return err
 		}
-		if createOnly && err == nil {
+		if createOnly && !missing {
 			return projectIDConflict()
 		}
 		now := time.Now().UTC()
@@ -249,8 +263,9 @@ func (r *ProjectsRepo) writeProject(v domain.Project, createOnly bool) error {
 			"id": v.ID, "business_domain_id": v.BusinessDomainID, "project_key": v.Key, "name": v.Name, "owner_user_id": owner,
 			"payload": mustJSON(payload), "created_at": timePtr(v.CreatedAt), "updated_at": timePtr(v.UpdatedAt),
 		}
-		if createOnly {
-			// Two concurrent transactions can both observe an unused ID.
+		if missing {
+			// The unique key arbitrates concurrent creates, including PutProject.
+			// Never replace a roster that was not checked under the parent lock.
 			err = tx.Table("projects").Create(values).Error
 			if errors.Is(err, gorm.ErrDuplicatedKey) {
 				return projectIDConflict()
@@ -298,5 +313,5 @@ func (r *ProjectsRepo) writeProject(v domain.Project, createOnly bool) error {
 			}
 		}
 		return nil
-	})
+	}, r.admissionTxOptions()...)
 }

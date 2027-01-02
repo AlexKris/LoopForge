@@ -270,6 +270,8 @@ var ErrMCPImportDuplicateID = errors.New("导入批次中存在重复的 MCP id�
 type MCPServerChange struct {
 	Definition domain.MCPServerDefinition
 	Previous   domain.MCPServerDefinition
+	// CopyFilesFrom is the authorized source of a new project clone.
+	CopyFilesFrom *domain.MCPServerDefinition
 }
 
 // SaveMCPServers checks the authorized scope and owner under the write lock.
@@ -286,6 +288,11 @@ func (r *CatalogRepo) SaveMCPServers(changes ...MCPServerChange) ([]domain.MCPSe
 			v, err := r.saveMCPServer(tx, change, writtenIDs)
 			if err != nil {
 				return err
+			}
+			if source := change.CopyFilesFrom; source != nil {
+				if err := r.copyMCPFiles(tx, *source, v); err != nil {
+					return err
+				}
 			}
 			writtenIDs[v.ID] = struct{}{}
 			saved = append(saved, v)
@@ -619,6 +626,23 @@ func (r *CatalogRepo) DeleteSandbox(id string) error {
 }
 
 // ---------- Workflows ----------
+
+// HasProjectWorkflow is a chat hint, not an access check. An unavailable
+// catalog omits the hint. Stop at the first project definition and keep
+// generic template IDs reserved without loading any graphs.
+func (r *CatalogRepo) HasProjectWorkflow(projectID string) bool {
+	if projectID == "" {
+		return false
+	}
+	templates := r.DB.Model(&genericTemplateRow{}).Select("id")
+	var ids []string
+	err := r.DB.Model(&workflowRow{}).
+		Where(r.sqlPayloadJSONText("projectId")+" = ?", projectID).
+		Where("id = "+r.sqlPayloadJSONText("id")).
+		Where("id NOT IN (?)", templates).
+		Limit(1).Pluck("id", &ids).Error
+	return err == nil && len(ids) == 1
+}
 
 // Workflows lists project LOOPs plus stored generic templates. A leftover
 // workflows-table row occupying a generic id is filtered out so the template
@@ -970,6 +994,7 @@ func (r *CatalogRepo) PutScheduleJob(v domain.ScheduleJob) error {
 		}
 		v.UpdatedAt = now
 		v.NextRunAt = nil
+		v.LastFinishedAt = old.LastFinishedAt
 		if v.Enabled && (old.ID == "" || !old.Enabled) {
 			v.EnabledAt = now
 		} else {
@@ -1266,6 +1291,10 @@ func normalizeSandboxProfile(profile domain.SandboxProfile) domain.SandboxProfil
 	case domain.SandboxDriverLocal, domain.SandboxDriverNative, domain.SandboxDriverSeatbelt, domain.SandboxDriverBwrap:
 		profile.Driver = domain.SandboxDriverNative
 		profile.ReadOnlyRootFS = false
+		profile.NativeWritablePaths = domain.NormalizeNativeWritablePaths(profile.NativeWritablePaths)
+	default:
+		// Only native sandboxes write to host directories.
+		profile.NativeWritablePaths = nil
 	}
 	return profile
 }

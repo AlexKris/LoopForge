@@ -22,7 +22,8 @@ type Engine struct {
 	sandboxes          *runtime.Manager
 	runner             *runtime.ExecutorRunner
 	mu                 sync.Mutex
-	stateMu            sync.Mutex
+	stateMu            sync.RWMutex // exclusive for control operations spanning multiple runs
+	stateWrites        keyedLocks
 	running            map[string]context.CancelFunc
 	runEnvMu           sync.Mutex
 	runEnvs            map[string]*runEnvironment
@@ -94,6 +95,7 @@ type Engine struct {
 
 	obsMu      sync.Mutex
 	obsPending []pendingObservation
+	obsLoad    map[string]observationLoad
 	obsKick    chan struct{}
 
 	WorkspaceActive              func(domain.Run) bool
